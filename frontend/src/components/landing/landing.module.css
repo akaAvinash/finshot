@@ -1,0 +1,118 @@
+.landing {
+  --shell-gutter: clamp(1.25rem, 4.1vw, 4.25rem);
+  --landing-gold: #825706;
+  --landing-action: #efbb55;
+  --braid-line: #a76e1e;
+  --braid-highlight: #aa5405;
+}
+
+:global(.dark) .landing {
+  --landing-gold: #f6c15c;
+  --landing-action: #f6c15c;
+  --braid-line: #dfa452;
+  --braid-highlight: #fff2cc;
+}
+
+.shell {
+  width: min(calc(100% - var(--shell-gutter) * 2), 96rem);
+  margin-inline: auto;
+}
+
+.signIn {
+  border-color: color-mix(in srgb, var(--landing-gold) 62%, transparent);
+  background: transparent;
+}
+
+.hero {
+  position: relative;
+  min-height: clamp(36rem, calc(100svh - 7rem), 51.5rem);
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.hero::before {
+  position: absolute;
+  z-index: -2;
+  inset: 0;
+  pointer-events: none;
+  content: "";
+  background: radial-gradient(ellipse at 73% 69%, color-mix(in srgb, var(--braid-line) 8%, transparent), transparent 50%);
+}
+
+.heroContent {
+  padding-block: clamp(7rem, 18svh, 11rem) 11rem;
+}
+
+.title {
+  font-size: clamp(2.8rem, 4.4vw, 4.75rem);
+  font-weight: 650;
+  line-height: 1.06;
+  letter-spacing: -0.052em;
+}
+
+.title span {
+  color: var(--landing-gold);
+}
+
+.description {
+  max-width: 39rem;
+  margin-top: 1.6rem;
+  color: var(--muted-foreground);
+  font-size: clamp(1.125rem, 1.48vw, 1.55rem);
+  line-height: 1.47;
+}
+
+.workspace {
+  background: var(--landing-action);
+}
+
+.workspace:hover {
+  background: color-mix(in srgb, var(--landing-action) 86%, #fff);
+}
+
+.braid {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.braidControl {
+  position: absolute;
+  right: var(--shell-gutter);
+  bottom: 1rem;
+  opacity: 0.75;
+}
+
+@media (max-width: 639px) {
+  .hero {
+    min-height: 0;
+  }
+
+  .heroContent {
+    padding-block: 3.8rem 13rem;
+  }
+
+  .title {
+    font-size: clamp(1.9rem, 9.4vw, 2.8rem);
+  }
+
+  .description {
+    margin-top: 1.25rem;
+    font-size: 1rem;
+  }
+
+  .braid {
+    inset: auto 0 0;
+    height: 15rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .braidControl {
+    display: none;
+  }
+}

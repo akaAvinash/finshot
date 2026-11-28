@@ -124,7 +124,7 @@ export function StagingLoginForm({ testerSignInEnabled = false }: { testerSignIn
         className="px-1 text-xs" onClick={() => changeMethod(option)}>{methods[option]}</Button>)}
     </div>
     <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
-      {tester ? "Enter the mobile number and single-use invite code you received. Tester access is limited to paper and demo trading." :
+      {tester ? "Enter the mobile number and single-use invite code you received. Tester access is limited to a simulated workspace." :
         email ? "If your number is invited, we’ll send a code to the email on file." : recovery ?
         "Use a saved recovery code to sign in and replace your authenticator. This retires your other recovery codes." :
         "Enter your mobile number and the current code from your authenticator app."}

@@ -62,6 +62,8 @@ test("moves the gold lights once and opens sign-in with a matching heartbeat", a
   await landing.openWorkspace();
   await expect(page).toHaveURL(/\/login$/);
   await expect(page.getByLabel("Mobile number")).toBeVisible();
+  await expect(page.getByText("Strategies, backtests and automated trade.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("main")).not.toContainText(/paper (?:engine|mode|trad)/i);
   const heartbeat = page.getByTestId("login-heartbeat");
   await expect(heartbeat).toHaveCSS("animation-duration", "4.5s");
   await expect(heartbeat).toHaveCSS("animation-iteration-count", "1");

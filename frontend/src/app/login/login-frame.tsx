@@ -42,10 +42,12 @@ export function LoginFrame({ preview = false, title, children }: { preview?: boo
       <header className="flex items-center justify-between gap-4 px-6 py-6 sm:px-10 lg:px-16 lg:py-10">
         <Wordmark />
         <div className="flex items-center gap-3">
-          <span className="hidden items-center gap-2 rounded-full border border-border bg-card/60 px-3 py-1.5 font-mono text-xs text-muted-foreground sm:inline-flex">
-            <span aria-hidden className="size-1.5 rounded-full bg-primary" />
-            {preview ? "Frontend preview" : "Paper mode · no real money"}
-          </span>
+          {preview && (
+            <span className="hidden items-center gap-2 rounded-full border border-border bg-card/60 px-3 py-1.5 font-mono text-xs text-muted-foreground sm:inline-flex">
+              <span aria-hidden className="size-1.5 rounded-full bg-primary" />
+              Frontend preview
+            </span>
+          )}
           <ThemeToggle />
         </div>
       </header>
@@ -57,7 +59,7 @@ export function LoginFrame({ preview = false, title, children }: { preview?: boo
             <span className="text-accent-foreground">real.</span>
           </p>
           <p className="mt-6 max-w-md text-base leading-relaxed text-muted-foreground sm:text-lg">
-            Strategies, backtests and a live paper engine for the Indian market. Invite only.
+            Strategies, backtests and automated trade.
           </p>
         </div>
 

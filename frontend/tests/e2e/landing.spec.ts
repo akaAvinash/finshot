@@ -93,6 +93,29 @@ test("fits a phone and keeps the gold braid still in reduced motion across theme
   await expect(page.getByTestId("login-heartbeat")).toBeHidden();
 });
 
+test("restarts the sign-in heartbeat when the tab becomes visible again", async ({ page }) => {
+  await page.goto("/login");
+  const mobileNumber = page.getByLabel("Mobile number");
+  await mobileNumber.fill("98765 43210");
+  const heartbeat = page.getByTestId("login-heartbeat");
+  const original = await heartbeat.elementHandle();
+
+  await heartbeat.evaluate((path) => {
+    path.getAnimations().forEach((animation) => animation.pause());
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(await original.evaluate((path) => path.isConnected)).toBe(true);
+  await page.evaluate(() => {
+    Reflect.deleteProperty(document, "visibilityState");
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+
+  await expect.poll(() => original.evaluate((path) => path.isConnected)).toBe(false);
+  await expect.poll(() => heartbeat.evaluate((path) => path.getAnimations().some((animation) => animation.playState === "running"))).toBe(true);
+  await expect(mobileNumber).toHaveValue("98765 43210");
+});
+
 test("opens the dashboard with the same palette for a signed-in user", async ({ page }) => {
   const landing = new FinShotLanding(page);
   await openDashboard(page);

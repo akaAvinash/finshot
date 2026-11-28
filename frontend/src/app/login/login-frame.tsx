@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { ShieldCheck } from "lucide-react";
 import { Wordmark } from "@/components/wordmark";
 import { ThemeToggle } from "@/components/theme-toggle";
-import styles from "./login-frame.module.css";
+import { LoginHeartbeat } from "./login-heartbeat";
 
 const equityLine = "M0 420 C120 420 170 398 249 398 S350 355 415 365 C452 371 475 377 499 355 L532 322 Q546 308 555 325 L583 371 Q590 383 596 364 L640 220 Q648 202 656 222 L696 320 Q704 338 714 323 L750 277 Q760 264 772 277 C819 324 872 272 936 243 S1069 192 1132 177 S1220 126 1280 106";
 
@@ -25,18 +25,7 @@ export function LoginFrame({ preview = false, title, children }: { preview?: boo
         </defs>
         <path d={`${equityLine} L1280 520 L0 520 Z`} fill="url(#login-equity-fill)" />
         <path d={equityLine} fill="none" stroke="url(#login-equity)" strokeWidth="2.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
-        <path
-          data-testid="login-heartbeat"
-          d={equityLine}
-          pathLength={100}
-          fill="none"
-          stroke="var(--gold-highlight)"
-          strokeWidth="2.75"
-          strokeLinejoin="round"
-          strokeLinecap="round"
-          vectorEffect="non-scaling-stroke"
-          className={styles.heartbeat}
-        />
+        <LoginHeartbeat path={equityLine} />
       </svg>
 
       <header className="flex items-center justify-between gap-4 px-6 py-6 sm:px-10 lg:px-16 lg:py-10">

@@ -21,7 +21,7 @@ FinShot is being built for my own trading workflow. The first live pilot is plan
 
 - **Private staging.** Have an invitation, access to the private Tailscale network, your invited phone number, and access to the registered email for first-time setup. Use an authenticator app for later sign-ins and keep your recovery codes somewhere private.
 - **Local preview.** For approved development, install Node.js 22.12 or newer and npm. The preview comes with sample data.
-- **Backend.** Have Python 3.12, PostgreSQL 16, and Redis 7. Docker Compose is used for staging. Keep passwords, email credentials, and any broker keys outside the repo. Follow the [backend setup](backend/README.md) and [staging handoff](backend/docs/STAGING_HANDOFF.md).
+- **Backend.** Have Python 3.12, PostgreSQL 16, and Redis 7. Docker Compose is used for staging. Keep passwords, email credentials, and any broker keys outside the repo. Follow the [backend setup](backend/README.md) , [staging handoff](backend/docs/STAGING_HANDOFF.md) and [public hosting](backend/docs/PUBLIC_HOSTING.md) (finshot.ksaklabs.com, private server name, rollback).
 - **Planned live pilot.** The account owner will need an approved broker setup, permission to use the market feed, and risk controls that have passed testing.
 
 ```sh

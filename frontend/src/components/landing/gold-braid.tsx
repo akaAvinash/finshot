@@ -1,13 +1,12 @@
 "use client";
 
-import { Pause, Play } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { Button } from "@/components/ui/button";
+import { useEffect, useRef } from "react";
 import styles from "./landing.module.css";
 
 const width = 1600;
 const height = 780;
 const maxCanvasPixels = 1_800_000;
+const motionDuration = 4_600;
 const lanes = [
   {
     path: "M 310 617 C 533 596 635 353 814 370 C 943 381 1012 434 1129 416 C 1315 387 1391 148 1620 79",
@@ -33,8 +32,6 @@ const lanes = [
 
 export function GoldBraid() {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const elapsed = useRef(2_700);
-  const [paused, setPaused] = useState(false);
 
   useEffect(() => {
     const element = canvas.current;
@@ -44,8 +41,9 @@ export function GoldBraid() {
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     const strokes = lanes.map((lane) => ({ ...lane, path: new Path2D(lane.path) }));
     let frame = 0;
-    let lastDraw: number | undefined;
-    let visible = true;
+    let elapsed = 0;
+    let started: number | undefined;
+    let lastDraw = 0;
     let lineColor = "";
     let highlightColor = "";
     let base: CanvasGradient;
@@ -71,7 +69,7 @@ export function GoldBraid() {
         context.strokeStyle = base;
         context.stroke(stroke.path);
 
-        const head = ((elapsed.current / stroke.duration + stroke.offset) % 1) * (width + 160);
+        const head = (((elapsed + 2_700) / stroke.duration + stroke.offset) % 1) * (width + 160);
         const flow = context.createLinearGradient(head - 100, 0, head + 22, 0);
         flow.addColorStop(0, "transparent");
         flow.addColorStop(0.68, lineColor);
@@ -109,37 +107,32 @@ export function GoldBraid() {
 
     const themeChanged = () => {
       const colors = getComputedStyle(element);
-      lineColor = colors.getPropertyValue("--braid-line").trim();
-      highlightColor = colors.getPropertyValue("--braid-highlight").trim();
+      lineColor = colors.getPropertyValue("--chart-line").trim();
+      highlightColor = colors.getPropertyValue("--gold-highlight").trim();
       updateBase();
       draw();
     };
 
     function tick(now: number) {
-      if (lastDraw === undefined || now - lastDraw >= 32) {
-        elapsed.current += lastDraw === undefined ? 0 : Math.min(now - lastDraw, 100);
+      started ??= now;
+      elapsed = Math.min(now - started, motionDuration);
+      if (now - lastDraw >= 32 || elapsed === motionDuration) {
         lastDraw = now;
         draw();
       }
-      frame = requestAnimationFrame(tick);
+      if (elapsed < motionDuration) frame = requestAnimationFrame(tick);
     }
 
     function syncMotion() {
       cancelAnimationFrame(frame);
-      lastDraw = undefined;
-      if (!paused && !motion.matches && visible) frame = requestAnimationFrame(tick);
+      if (!motion.matches && elapsed < motionDuration) frame = requestAnimationFrame(tick);
     }
 
     const bounds = new ResizeObserver(resize);
     const theme = new MutationObserver(themeChanged);
-    const presence = new IntersectionObserver(([entry]) => {
-      visible = entry.isIntersecting;
-      syncMotion();
-    });
     themeChanged();
     resize();
     bounds.observe(element);
-    presence.observe(element);
     theme.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
     motion.addEventListener("change", syncMotion);
     syncMotion();
@@ -147,24 +140,12 @@ export function GoldBraid() {
     return () => {
       cancelAnimationFrame(frame);
       bounds.disconnect();
-      presence.disconnect();
       theme.disconnect();
       motion.removeEventListener("change", syncMotion);
     };
-  }, [paused]);
+  }, []);
 
   return (
-    <>
-      <canvas ref={canvas} aria-hidden className={styles.braid} data-testid="gold-braid" />
-      <Button
-        variant="ghost"
-        size="icon"
-        className={styles.braidControl}
-        onClick={() => setPaused((current) => !current)}
-        aria-label={paused ? "Resume background animation" : "Pause background animation"}
-      >
-        {paused ? <Play aria-hidden /> : <Pause aria-hidden />}
-      </Button>
-    </>
+    <canvas ref={canvas} aria-hidden className={styles.braid} data-testid="gold-braid" />
   );
 }

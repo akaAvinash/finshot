@@ -17,12 +17,11 @@ class FinShotLanding {
     return this.braid().evaluate((canvas: HTMLCanvasElement) => canvas.toDataURL());
   }
 
-  pause() {
-    return this.page.getByRole("button", { name: "Pause background animation" });
-  }
-
-  resume() {
-    return this.page.getByRole("button", { name: "Resume background animation" });
+  palette() {
+    return this.page.evaluate(() => {
+      const styles = getComputedStyle(document.documentElement);
+      return ["--primary", "--accent-foreground", "--chart-line"].map((name) => styles.getPropertyValue(name).trim());
+    });
   }
 
   async expectStill() {
@@ -39,8 +38,9 @@ class FinShotLanding {
   }
 }
 
-test("moves the gold lights and pauses and resumes them before opening sign-in", async ({ page }) => {
+test("moves the gold lights once and opens sign-in with a matching heartbeat", async ({ page }) => {
   const landing = new FinShotLanding(page);
+  await page.clock.install();
   await landing.open();
   await expect(page.getByText("Explore Indian markets, test trading ideas, and build your routine automation trade setups", { exact: true })).toBeVisible();
   await expect(page.getByRole("main")).not.toContainText(/paper trad/i);
@@ -49,21 +49,24 @@ test("moves the gold lights and pauses and resumes them before opening sign-in",
   await expect(brand).toBeVisible();
   await expect(brand.locator("img")).toHaveAttribute("src", "/brand/finshot-gold-fin.png");
   await expect(landing.braid()).toBeVisible();
+  await expect(page.getByRole("button", { name: /pause|resume background animation/i })).toHaveCount(0);
   expect(await landing.braid().evaluate((canvas) => canvas.clientWidth)).toBe(await page.evaluate(() => window.innerWidth));
   const initial = await landing.braidFrame();
   await expect.poll(() => landing.braidFrame()).not.toBe(initial);
   await capture(page, "landing-desktop-dark");
 
-  await landing.pause().click();
-  await expect(landing.resume()).toBeVisible();
+  await page.clock.fastForward(5_000);
   await landing.expectStill();
-  const paused = await landing.braidFrame();
-  await landing.resume().press("Enter");
-  await expect.poll(() => landing.braidFrame()).not.toBe(paused);
 
+  const palette = await landing.palette();
   await landing.openWorkspace();
   await expect(page).toHaveURL(/\/login$/);
   await expect(page.getByLabel("Mobile number")).toBeVisible();
+  const heartbeat = page.getByTestId("login-heartbeat");
+  await expect(heartbeat).toHaveCSS("animation-duration", "4.5s");
+  await expect(heartbeat).toHaveCSS("animation-iteration-count", "1");
+  expect(await landing.palette()).toEqual(palette);
+  await capture(page, "login-gold-heartbeat");
   await page.goBack();
   await expect(page.getByRole("heading", { name: "How FinShot works" })).toBeVisible();
 });
@@ -74,7 +77,6 @@ test("fits a phone and keeps the gold braid still in reduced motion across theme
   await page.emulateMedia({ reducedMotion: "reduce" });
   await landing.open();
   await expect(landing.braid()).toBeVisible();
-  await expect(landing.pause()).toBeHidden();
   await landing.expectStill();
   const narrow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
   expect(narrow).toBe(true);
@@ -85,13 +87,17 @@ test("fits a phone and keeps the gold braid still in reduced motion across theme
   await expect.poll(() => landing.braidFrame()).not.toBe(dark);
   await landing.expectStill();
   await capture(page, "landing-mobile-light");
+  await landing.openWorkspace();
+  await expect(page.getByTestId("login-heartbeat")).toBeHidden();
 });
 
-test("opens the dashboard from the homepage for a signed-in user", async ({ page }) => {
+test("opens the dashboard with the same palette for a signed-in user", async ({ page }) => {
   const landing = new FinShotLanding(page);
   await openDashboard(page);
   await landing.open();
+  const palette = await landing.palette();
   await landing.openWorkspace();
   await expect(page).toHaveURL(/\/dashboard$/);
   await expect(page.getByRole("heading", { name: "Trading overview" })).toBeVisible();
+  expect(await landing.palette()).toEqual(palette);
 });

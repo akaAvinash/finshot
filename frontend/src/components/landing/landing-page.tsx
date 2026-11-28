@@ -53,7 +53,7 @@ export function LandingPage() {
               <span>Rehearse the trade.</span>
             </h1>
             <p className={styles.description}>{landingDescription}</p>
-            <Button asChild className={`${styles.workspace} mt-8 min-h-12 px-6 text-base font-semibold sm:mt-10 sm:min-h-14 sm:px-8 sm:text-lg`}>
+            <Button asChild className="mt-8 min-h-12 px-6 text-base font-semibold sm:mt-10 sm:min-h-14 sm:px-8 sm:text-lg">
               <Link href="/login" prefetch={false}>Open workspace</Link>
             </Button>
           </div>

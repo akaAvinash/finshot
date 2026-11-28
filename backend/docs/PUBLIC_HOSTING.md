@@ -43,10 +43,11 @@ hostnames. `TRUSTED_PROXY_HOPS=1`. First sign-in codes go by email (SMTP, STARTT
 - Backend `c4bc9e3` (PR #88), image `finshot-prod-api:local`; the same image runs on staging.
 - Database: Alembic **0019**, empty apart from operator invites. No staging data was
   copied: every staging account is a QA or tester account.
-- Frontend: built from the staging box's `af23ff4` source plus the login-page changes
-  in PR #91 (not from `main`, which has newer frontend changes). Image
-  `finshot-prod-frontend:local`. **Next frontend deploy should build from `main` once
-  PR #91 is merged**, then run the production checks.
+- Frontend: built from `main` (`3a26f94`) plus the PR #91 changes (login page, app shell and
+  shared components), image `finshot-prod-frontend:local` (tag `app-restyle`). Earlier
+  production frontends were built from the staging box's `af23ff4` source. After PR #91
+  merges, rebuild from `main` and run the production checks. Signed-in screens were checked
+  in preview mode only.
 
 ## Operator tasks
 
@@ -124,7 +125,7 @@ host-only.
    Rule or a Caddy `redir` in the old site block.
 8. Verify as above, then tell users to sign in again.
 
-## Login page (PR #91)
+## Login page and app look (PR #91)
 
 The public sign-in page no longer says "staging". It shows "Sign in", the placeholder
 `9xxxx xxxxx`, and the hero "Rehearse every trade before it is real." with a rising
@@ -132,3 +133,9 @@ equity line and a frosted card (direction "Signal Glass"; the other two explored
 "Obsidian & Gold" and "Ledger Paper"). The layout is `frontend/src/app/login/login-frame.tsx`
 and uses the theme tokens, so light and dark both work. The staging e2e spec expects the
 `Sign in` heading.
+
+Inside the app the same look comes from shared pieces: `components/ui/card.tsx` (hairline, soft
+glass), `components/ui/table.tsx` (ledger rows, mono uppercase headers, tabular figures),
+`components/page-heading.tsx` (gold rule), `components/workspace-shell-client.tsx` (outlined active
+nav item, top glow, "Paper session" and "Paper trading" labels) and the larger dashboard value in
+`components/dashboard/portfolio-card.tsx`.

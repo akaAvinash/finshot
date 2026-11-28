@@ -12,7 +12,7 @@ export function LoginFrame({ preview = false, title, children }: { preview?: boo
         <div aria-hidden className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_bottom_left,var(--chart-fill),transparent_60%)]" />
         <div className="relative"><Wordmark /></div>
         <div className="relative max-w-lg">
-          <Status tone="accent"><FlaskConical aria-hidden className="size-3.5" /> {preview ? "Frontend preview" : "Invite-only · paper trading"}</Status>
+          <Status tone="accent"><FlaskConical aria-hidden className="size-3.5" /> {preview ? "Frontend preview" : "Rehearse every trade before it is real."}</Status>
           <p className="mt-6 text-[clamp(2.75rem,5.3vw,5.1rem)] leading-[0.99] font-semibold tracking-[-0.07em]">
             Your Indian<br className="hidden xl:block" /> trading workspace<span className="text-accent-foreground">.</span>
           </p>

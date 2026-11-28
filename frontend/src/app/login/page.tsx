@@ -16,7 +16,7 @@ export default async function LoginPage() {
 
   const preview = session.mode === "preview";
   const config = readAuthConfig();
-  return <LoginFrame preview={preview} title={preview ? "Preview sign-in" : "Staging sign-in"}>
+  return <LoginFrame preview={preview} title={preview ? "Preview sign-in" : "Sign in"}>
     {session.mode === "unavailable" ? <p role="alert" className="mt-2 text-sm leading-relaxed text-negative">
       Sign-in is temporarily unavailable. Reload to try again.
     </p> : preview ? <>

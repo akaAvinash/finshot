@@ -28,7 +28,7 @@ test("requires backend sign-in, preserves rotated cookies, and revokes the sessi
   await context.addCookies([{ name: "tradeo-preview-session", value: "phase-1", url: origin }]);
   await page.goto("/dashboard");
   await expect(page).toHaveURL(/\/login$/);
-  await expect(page.getByRole("heading", { name: "Staging sign-in" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
   await expect(page.getByText("123456")).toHaveCount(0);
 
   const phone = page.getByLabel("Mobile number");

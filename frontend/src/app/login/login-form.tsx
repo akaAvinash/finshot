@@ -35,7 +35,7 @@ export function LoginForm() {
               inputMode="tel"
               value={phone}
               onChange={(event) => setPhone(event.target.value)}
-              placeholder="98765 43210"
+              placeholder="9xxxx xxxxx"
               className="pl-19"
               aria-invalid={!!state.error}
               aria-describedby={state.error ? "login-error" : undefined}

@@ -135,7 +135,7 @@ export function StagingLoginForm({ testerSignInEnabled = false }: { testerSignIn
         <div className="relative">
           <span aria-hidden className="pointer-events-none absolute inset-y-0 left-3 flex items-center gap-2 text-sm text-muted-foreground"><Smartphone className="size-4" /> +91</span>
           <Input id="staging-phone" type="tel" autoComplete="tel-national" value={phone} onChange={({ target }) => setPhone(target.value)}
-            className="pl-19" maxLength={18} placeholder="98765 43210" readOnly={pending} required />
+            className="pl-19" maxLength={18} placeholder="9xxxx xxxxx" readOnly={pending} required />
         </div>
       </div>}
       {challenge && <p className="text-sm text-muted-foreground">Code requested for the number ending in {challenge.phone.slice(-4)}.</p>}

@@ -12,7 +12,7 @@ export function LoginFrame({ preview = false, title, children }: { preview?: boo
         <div aria-hidden className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_bottom_left,var(--chart-fill),transparent_60%)]" />
         <div className="relative"><Wordmark /></div>
         <div className="relative max-w-lg">
-          <Status tone="accent"><FlaskConical aria-hidden className="size-3.5" /> {preview ? "Frontend preview" : "Private staging"}</Status>
+          <Status tone="accent"><FlaskConical aria-hidden className="size-3.5" /> {preview ? "Frontend preview" : "Invite-only · paper trading"}</Status>
           <p className="mt-6 text-[clamp(2.75rem,5.3vw,5.1rem)] leading-[0.99] font-semibold tracking-[-0.07em]">
             Your Indian<br className="hidden xl:block" /> trading workspace<span className="text-accent-foreground">.</span>
           </p>
@@ -20,7 +20,7 @@ export function LoginFrame({ preview = false, title, children }: { preview?: boo
             Explore portfolio performance, a market watchlist and sample activity in one dashboard.
           </p>
         </div>
-        <p className="relative text-sm text-muted-foreground">{productName} {preview ? "preview" : "staging"} · India</p>
+        <p className="relative text-sm text-muted-foreground">{productName} {preview ? "preview · India" : "· India"}</p>
       </aside>
       <div className="relative flex min-h-dvh flex-col">
         <header className="flex h-18 items-center justify-between px-6 sm:px-10 lg:justify-end">

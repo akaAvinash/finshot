@@ -46,7 +46,7 @@ export function PortfolioChart({ points, label = "Sample portfolio chart", forma
       lineColor: color(tone === "negative" ? "--negative" : "--chart-line"),
       topColor: tone === "negative" ? `${color("--negative")}35` : color("--chart-fill"),
       bottomColor: "transparent",
-      lineWidth: 2,
+      lineWidth: 3,
       priceLineVisible: false,
       lastValueVisible: false,
       priceFormat: { type: "custom", formatter: formatValue },

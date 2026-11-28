@@ -46,7 +46,7 @@ test("requires backend sign-in, preserves rotated cookies, and revokes the sessi
   await code.fill("728391");
   await signIn.click();
   await expect(page).toHaveURL(/\/dashboard$/);
-  await expect(page.getByText("Staging session")).toBeVisible();
+  await expect(page.getByText("Paper session")).toBeVisible();
 
   const authCookies = (await context.cookies()).filter(({ name }) => name.startsWith("__Host-tradeo_"));
   expect(authCookies.map(({ name }) => name).sort()).toEqual(["__Host-tradeo_csrf", "__Host-tradeo_session"]);
@@ -61,7 +61,7 @@ test("requires backend sign-in, preserves rotated cookies, and revokes the sessi
   await signOut.click();
   await expect(page.getByText("We couldn’t confirm sign-out. Try again.")).toBeVisible();
   await expect(page).toHaveURL(/\/markets$/);
-  await expect(page.getByText("Staging session")).toBeVisible();
+  await expect(page.getByText("Paper session")).toBeVisible();
   expect(await page.evaluate(async (path) => (await fetch(path)).status, `${auth}/me`)).toBe(200);
 
   await signOut.click();

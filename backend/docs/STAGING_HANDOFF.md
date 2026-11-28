@@ -1,5 +1,7 @@
 # Staging demo handoff (TRAD-6, T03)
 
+Public production hosting is documented in [PUBLIC_HOSTING.md](PUBLIC_HOSTING.md).
+
 Demo, sandbox and paper only. Staging is a private Tailscale host that cloud
 sessions cannot reach, so every step marked **on staging** runs through a Remote
 Control session on the owner's machine, with the owner's approval.

@@ -66,7 +66,7 @@ test("moves the gold lights once and opens sign-in with a matching heartbeat", a
   await expect(page.getByRole("main")).not.toContainText(/paper (?:engine|mode|trad)/i);
   const heartbeat = page.getByTestId("login-heartbeat");
   await expect(heartbeat).toHaveCSS("animation-duration", "4.5s");
-  await expect(heartbeat).toHaveCSS("animation-iteration-count", "1");
+  await expect(heartbeat).toHaveCSS("animation-iteration-count", "infinite");
   expect(await landing.palette()).toEqual(palette);
   await capture(page, "login-gold-heartbeat");
   await page.goBack();

@@ -31,7 +31,7 @@ function Navigation({ pathname, tester, onNavigate }: { pathname: string; tester
             className={cn(
               "flex min-h-10 items-center gap-3 rounded-lg px-3 text-sm font-medium transition-colors",
               active
-                ? "bg-primary text-primary-foreground"
+                ? "bg-primary/12 text-accent-foreground ring-1 ring-inset ring-primary/30"
                 : "text-muted-foreground hover:bg-surface-raised hover:text-foreground",
             )}
           >
@@ -50,7 +50,7 @@ function SessionControls({ mode }: { mode: AuthMode }) {
   return (
     <div className="border-t border-border pt-3">
       <div className="mb-2 flex items-center gap-2 px-3 text-xs text-muted-foreground">
-        <FlaskConical aria-hidden className="size-3.5 text-accent-foreground" /> {preview ? "Simulated session" : "Staging session"}
+        <FlaskConical aria-hidden className="size-3.5 text-accent-foreground" /> {preview ? "Simulated session" : "Paper session"}
       </div>
       <form action={action}>
         <Button type="submit" variant="ghost" className="w-full justify-start px-3" disabled={pending}>
@@ -82,7 +82,8 @@ export function WorkspaceShellClient({ mode, tester, children }: { mode: AuthMod
         <div className="mt-auto pb-4"><SessionControls mode={mode} /></div>
       </aside>
 
-      <div className="min-w-0 bg-background">
+      <div className="relative min-w-0 bg-background">
+        <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 h-96 bg-[radial-gradient(ellipse_at_75%_0%,var(--chart-fill),transparent_62%)] opacity-70" />
         <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-2 border-b border-border bg-background/95 px-4 backdrop-blur sm:px-6 xl:px-8">
           <div className="flex min-w-0 items-center gap-2 sm:gap-3">
             <div className="lg:hidden">
@@ -107,7 +108,7 @@ export function WorkspaceShellClient({ mode, tester, children }: { mode: AuthMod
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
-            <Status tone="accent" dot>{tester ? "Tester · Paper only" : "Preview"}</Status>
+            <Status tone="accent" dot>{tester ? "Tester · Paper only" : mode === "preview" ? "Preview" : "Paper trading"}</Status>
             <div className="mx-1 hidden h-5 w-px bg-border sm:block" />
             <ThemeToggle />
             <Button asChild variant="ghost" size="icon" className="hidden sm:inline-flex">
@@ -115,7 +116,7 @@ export function WorkspaceShellClient({ mode, tester, children }: { mode: AuthMod
             </Button>
           </div>
         </header>
-        <main id="main-content" tabIndex={-1} className="mx-auto max-w-400 px-4 py-6 outline-none sm:px-6 sm:py-7 xl:px-8">
+        <main id="main-content" tabIndex={-1} className="relative mx-auto max-w-400 px-4 py-6 outline-none sm:px-6 sm:py-7 xl:px-8">
           {children}
         </main>
       </div>

@@ -1,0 +1,169 @@
+# UI interaction QA (qa/ui/TEST_CASE_CATALOG.csv, 297 planned cases): gestures, rapid interaction, navigation,
+# layout, input/focus, async/fault injection, paper-trading safety, soak and fuzz.
+#
+# Safety: preview mode (sample data, no backend) and the repo's local staging fixture (fake upstream, synthetic
+# accounts). No production URL, real broker, real credential or live order is reachable from these jobs.
+# Runs from main on the nightly schedule, manually, or called from qa-nightly. It holds no secrets and only a read token.
+name: qa-ui
+
+on:
+  schedule:
+    - cron: "30 19 * * *" # one hour after qa-nightly (18:30 UTC); active once this file is on the default branch
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit to test (default: main)"
+        default: main
+        type: string
+      profiles:
+        description: "Comma separated Playwright profiles for the preview suite"
+        default: "chromium-desktop,chromium-mobile,firefox-desktop,webkit-desktop"
+        type: string
+      soak_full:
+        description: "Also run the full-duration soak (5/15/30 min and 2 h cases, up to ~3.5 h)"
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      ref: { type: string, default: main }
+      profiles: { type: string, default: "chromium-desktop,chromium-mobile,firefox-desktop,webkit-desktop" }
+      soak_full: { type: boolean, default: false }
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-ui-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  preview:
+    name: preview ${{ matrix.profile }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [chromium-desktop, chromium-mobile, firefox-desktop, webkit-desktop]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ inputs.ref || 'main' }}", persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: "${{ env.NODE_VERSION }}", cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - name: Install
+        working-directory: frontend
+        run: npm ci --ignore-scripts
+      - name: Build and install browsers
+        working-directory: frontend
+        run: |
+          npm run build
+          npx playwright install --with-deps chromium firefox webkit
+      - name: Preview-mode UI suite (${{ matrix.profile }})
+        if: contains(format(',{0},', inputs.profiles || 'chromium-desktop,chromium-mobile,firefox-desktop,webkit-desktop'), format(',{0},', matrix.profile))
+        working-directory: frontend
+        env:
+          UI_PROFILES: ${{ matrix.profile }}
+          UI_JSON: ../out/ui/preview-${{ matrix.profile }}.json
+          UI_JUNIT: ../out/ui/preview-${{ matrix.profile }}.xml
+          UI_WORKERS: "2"
+        run: npx playwright test -c playwright.ui.config.ts --trace retain-on-failure
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ui-preview-${{ matrix.profile }}
+          path: |
+            out/ui/
+            frontend/test-results/ui/
+          retention-days: 14
+          if-no-files-found: warn
+
+  staging:
+    name: staging fixture ${{ matrix.profile }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [chromium-desktop, chromium-mobile]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ inputs.ref || 'main' }}", persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: "${{ env.NODE_VERSION }}", cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - name: Install, build, browsers
+        working-directory: frontend
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Staging-fixture UI suite (${{ matrix.profile }})
+        working-directory: frontend
+        env:
+          UI_PROFILES: ${{ matrix.profile }}
+          UI_JSON: ../out/ui/staging-${{ matrix.profile }}.json
+          UI_JUNIT: ../out/ui/staging-${{ matrix.profile }}.xml
+        run: npx playwright test -c playwright.ui-staging.config.ts --trace retain-on-failure
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ui-staging-${{ matrix.profile }}
+          path: |
+            out/ui/
+            frontend/test-results/ui-staging/
+          retention-days: 14
+          if-no-files-found: warn
+
+  soak:
+    if: inputs.soak_full
+    runs-on: ubuntu-latest
+    timeout-minutes: 260
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ inputs.ref || 'main' }}", persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: "${{ env.NODE_VERSION }}", cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - name: Install, build, browsers
+        working-directory: frontend
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Full-duration soak and fuzz
+        working-directory: frontend
+        env:
+          UI_PROFILES: chromium-desktop
+          UI_SOAK_FULL: "1"
+          UI_WORKERS: "1"
+          UI_JSON: ../out/ui/soak-full.json
+          UI_JUNIT: ../out/ui/soak-full.xml
+        run: npx playwright test -c playwright.ui.config.ts soak
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: ui-soak-full, path: out/ui/, retention-days: 14, if-no-files-found: warn }
+
+  report:
+    needs: [preview, staging, soak]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ inputs.ref || 'main' }}", persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: "ui-*", path: results, merge-multiple: true }
+      - name: Join results to the catalog (planned vs executed; blocked and skipped are not passes)
+        run: |
+          ls -R results || true
+          python qa/ui/report.py --json $(find results -name '*.json' -print | sort) \
+            --env "github-actions ${{ github.run_id }}" --sha "$(git rev-parse HEAD)" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --defects qa/ui/DEFECTS.md --out report
+          cat report/ui-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: ui-report, path: report/, retention-days: 30 }

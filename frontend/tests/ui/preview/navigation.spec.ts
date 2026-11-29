@@ -29,8 +29,8 @@ test(t("UI-0167"), async ({ page }) => {
   await assertHealthy(page, { path: "/dashboard" });
 });
 
-test(t("UI-0168"), async () => notRun("na", "preview mode renders sample data with no fetch; covered by the staging suite (UI-0168 staging)"));
-test(t("UI-0169"), async () => notRun("na", "preview mode has no mutation endpoint; covered by the staging suite (UI-0169 staging)"));
+test(t("UI-0168"), async () => notRun("na", "preview mode renders sample data with no fetch; covered by the staging-fixture suite (tests/ui/staging/async.spec.ts)"));
+test(t("UI-0169"), async () => notRun("na", "preview mode has no mutation endpoint; covered by the staging-fixture suite (tests/ui/staging/async.spec.ts)"));
 
 test(t("UI-0170"), async ({ page }) => {
   await page.goto("/dashboard", { waitUntil: "commit" });

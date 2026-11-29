@@ -1,11 +1,12 @@
 import type { Page, Route } from "@playwright/test";
-import { byCategory, title, type CatalogCase } from "../helpers/catalog";
+import { byCategory, byId, title, type CatalogCase } from "../helpers/catalog";
 import { expect, test } from "../helpers/guard";
 import { resetFixture, signInStaging } from "../helpers/staging";
 import { notRun, note } from "../helpers/status";
 
 const cases = Object.fromEntries(byCategory("Async and resilience").map((c) => [c.id, c]));
 const T = (id: string) => title(cases[id] as CatalogCase);
+const T0 = (id: string) => title(byId(id));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // Read-heavy screens that call the API in staging mode, with the control that re-fetches and a heading to assert.
@@ -212,4 +213,37 @@ test(T("UI-0238"), async ({ page, guard }) => {
   const after = await (await page.context().request.get("/api/v1/settings/profile")).json();
   expect(JSON.stringify(after)).toContain("Timeout Retry QA");
   await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
+});
+
+test(T0("UI-0168"), async ({ page, guard }) => {
+  guard.allow(/ERR_ABORTED|aborted|cancel/i);
+  await page.route("**/api/v1/**", async (route) => { if (!isRead(route)) return route.continue(); await sleep(2500); await route.continue().catch(() => undefined); });
+  await page.goto("/reports", { waitUntil: "commit" });
+  await sleep(500);
+  await page.goto("/alerts", { waitUntil: "commit" });
+  await sleep(3500);
+  await expect(page).toHaveURL(/\/alerts$/);
+  await expect(page.getByRole("heading", { level: 1, name: "Alerts" })).toBeVisible();
+});
+
+test(T0("UI-0169"), async ({ page, guard }) => {
+  guard.allow(/./);
+  await page.goto("/settings");
+  const name = page.locator('main input:is([type="text"], :not([type]))').first();
+  await name.fill("Navigate During Mutation");
+  let puts = 0;
+  await page.route("**/api/v1/settings/profile", async (route) => {
+    if (route.request().method() === "GET") return route.continue();
+    puts++;
+    await sleep(1500);
+    await route.continue().catch(() => undefined);
+  });
+  await page.getByRole("button", { name: "Save profile" }).click({ noWaitAfter: true });
+  await page.goto("/dashboard", { waitUntil: "commit" });
+  await sleep(3000);
+  const stored = JSON.stringify(await (await page.context().request.get("/api/v1/settings/profile")).json());
+  note("putsSent", String(puts));
+  expect(puts, "navigating away must not replay the mutation").toBeLessThanOrEqual(1);
+  note("storedAfterNavigateAway", stored.includes("Navigate During Mutation") ? "applied once" : "not applied (request abandoned)");
+  await expect(page.getByRole("heading", { level: 1, name: "Trading overview" })).toBeVisible();
 });

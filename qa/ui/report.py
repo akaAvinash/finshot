@@ -64,6 +64,7 @@ def main() -> int:
     ap.add_argument("--out", default="reports/ui")
     ap.add_argument("--run-url", default="")
     ap.add_argument("--defects", default="")
+    ap.add_argument("--latest-wins", action="store_true", help="results files are chronological reruns: a later file replaces earlier results for the same case id")
     a = ap.parse_args()
 
     catalog = load_catalog()
@@ -71,6 +72,8 @@ def main() -> int:
     runs: dict[str, list[dict]] = defaultdict(list)
     unmapped: list[str] = []
     for path in a.json:
+        if a.latest_wins:
+            seen_now = set()
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         for spec, t, file in walk({"suites": data.get("suites", [])}):
             m = ID_RE.match(spec["title"])
@@ -78,6 +81,9 @@ def main() -> int:
                 unmapped.append(spec["title"])
                 continue
             status, detail = classify(t)
+            if a.latest_wins and m.group(1) not in seen_now:
+                seen_now.add(m.group(1))
+                runs[m.group(1)] = []
             runs[m.group(1)].append({"project": t.get("projectName", "?"), "status": status, "detail": detail, "file": Path(file or "").name,
                                       "duration": (t.get("results") or [{}])[-1].get("duration", 0), "source": Path(path).stem})
 

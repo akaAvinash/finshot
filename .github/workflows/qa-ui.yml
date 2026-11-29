@@ -79,8 +79,7 @@ jobs:
           npx playwright test -c playwright.ui.config.ts --trace retain-on-failure 2>&1 | tee ../out/ui/run-${{ matrix.profile }}.log
           rc=${PIPESTATUS[0]}
           # failures are product/test findings reported by the report job; surface the tail as a public annotation
-          tail -c 1200 ../out/ui/run-${{ matrix.profile }}.log | tr '
-' ' ' | sed 's/^/::warning::tail: /'
+          tail -c 1200 ../out/ui/run-${{ matrix.profile }}.log | tr '\n' ' ' | sed 's/^/::warning::tail: /'
           exit $rc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -122,8 +121,7 @@ jobs:
           set +e
           npx playwright test -c playwright.ui-staging.config.ts --trace retain-on-failure 2>&1 | tee ../out/ui/run-staging-${{ matrix.profile }}.log
           rc=${PIPESTATUS[0]}
-          tail -c 1200 ../out/ui/run-staging-${{ matrix.profile }}.log | tr '
-' ' ' | sed 's/^/::warning::tail: /'
+          tail -c 1200 ../out/ui/run-staging-${{ matrix.profile }}.log | tr '\n' ' ' | sed 's/^/::warning::tail: /'
           exit $rc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

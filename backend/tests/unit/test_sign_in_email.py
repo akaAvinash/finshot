@@ -191,3 +191,49 @@ def test_implicit_tls_transport_uses_smtp_ssl_and_never_starttls(
     assert calls["context"].verify_mode == ssl.CERT_REQUIRED
     assert calls["login"] == ("finshot@ksaklabs.com", "pw")
     assert calls["sent"] == "hi" and calls["closed"]
+
+
+# ---------------------------------------------------------------- email-test
+
+
+def _smtp_settings(make_settings: SettingsFactory) -> Any:
+    return make_settings(
+        otp_email_provider="smtp",
+        smtp_host="smtp.hostinger.com",
+        smtp_port=465,
+        smtp_ssl=True,
+        smtp_starttls=False,
+        smtp_from="finshot@ksaklabs.com",
+        smtp_username="finshot@ksaklabs.com",
+        smtp_password="pw-never-printed",
+    )
+
+
+def test_email_test_sends_a_sample_code_and_prints_no_secrets(
+    make_settings: SettingsFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from app.auth import admin
+
+    transport = Recording()
+    import app.auth.providers as providers
+
+    original = providers.build_email_provider
+    monkeypatch.setattr(
+        providers, "build_email_provider", lambda settings: original(settings, transport)
+    )
+    code = asyncio.run(admin._email_test(_smtp_settings(make_settings), "me@example.com"))
+    out = capsys.readouterr()
+    assert code == 0 and "m***@example.com" in out.out
+    assert "pw-never-printed" not in out.out + out.err
+    assert len(transport.messages) == 1 and transport.messages[0]["To"] == "me@example.com"
+
+
+def test_email_test_refuses_without_smtp_and_bad_addresses(
+    make_settings: SettingsFactory,
+) -> None:
+    from app.auth import admin
+
+    assert asyncio.run(admin._email_test(make_settings(), "me@example.com")) == 1
+    assert asyncio.run(admin._email_test(_smtp_settings(make_settings), "not-an-email")) == 2

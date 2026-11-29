@@ -48,6 +48,9 @@ class AdminError(Exception):
     """A usage error to show to the operator."""
 
 
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
 def validate_phone(phone: str) -> str:
     if not _PHONE.fullmatch(phone):
         raise AdminError("phone must be an Indian mobile number in E.164 form (+91...)")
@@ -168,6 +171,9 @@ async def _run(args: argparse.Namespace) -> int:
         )
         return 0 if code else 1
 
+    if args.command == "email-test":
+        return await _email_test(settings, args.address)
+
     engine = create_engine(settings)
     now = datetime.now(UTC)
     try:
@@ -191,6 +197,32 @@ async def _run(args: argparse.Namespace) -> int:
                 print("authenticator removed" if done else "nothing to reset")
     finally:
         await engine.dispose()
+    return 0
+
+
+async def _email_test(settings: Settings, address: str) -> int:
+    """Send one sample code email through the configured SMTP mailbox.
+
+    The code is random and is not stored anywhere, so it cannot sign anyone in.
+    It uses the same provider as real sign-in codes, so a success proves the
+    SMTP settings, TLS and sender work. Nothing about the server reply, the
+    credentials or the code is printed."""
+    from app.auth.otp import OtpDeliveryError
+    from app.auth.providers import build_email_provider
+
+    if settings.otp_email_provider != "smtp":
+        print("OTP_EMAIL_PROVIDER is not smtp; nothing sent", file=sys.stderr)
+        return 1
+    if not EMAIL_RE.fullmatch(address):
+        print("that does not look like an email address", file=sys.stderr)
+        return 2
+    provider = build_email_provider(settings)
+    try:
+        await provider.deliver(address, provider.new_code())
+    except OtpDeliveryError as exc:
+        print(f"send failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"test code email sent to {mask_destination(address)}")
     return 0
 
 
@@ -244,6 +276,7 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("totp-reset").add_argument("phone")
     sub.add_parser("staging-otp").add_argument("phone")
     sub.add_parser("user-id").add_argument("phone")
+    sub.add_parser("email-test").add_argument("address")
     return parser
 
 

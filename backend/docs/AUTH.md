@@ -29,6 +29,7 @@ admin API):
     python -m app.auth.admin invite list                   # masked output
     python -m app.auth.admin totp-reset +91XXXXXXXXXX      # lost authenticator
     python -m app.auth.admin staging-otp +91XXXXXXXXXX     # staging provider only
+    python -m app.auth.admin email-test you@example.com    # sends one sample code email via SMTP_*
 
 Migration `0010` invites every phone that already has a user, so existing
 accounts keep working.

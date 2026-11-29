@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tradeo API Proposal
-  version: 0.13.0
+  version: 0.14.0
   description: |
     Proposed contract for Phase 2 market data (read-only), Phase A
     authentication, the demo broker workspace (no real broker access),
@@ -3798,8 +3798,11 @@ components:
           minLength: 1
           maxLength: 64
         environment:
-          enum: [DEMO]
-          description: Only demo providers exist. A live value needs its own contract change and owner approval.
+          enum: [DEMO, LIVE_READONLY]
+          description: >
+            DEMO providers make no network calls. LIVE_READONLY reads a real broker
+            account with read-only credentials held on the server; it is owner-only
+            and never places or changes orders.
         capabilities:
           type: array
           uniqueItems: true
@@ -3877,9 +3880,9 @@ components:
       additionalProperties: false
       properties:
         source:
-          const: demo
+          enum: [demo, broker]
         environment:
-          const: DEMO
+          enum: [DEMO, LIVE_READONLY]
         asOf:
           type: string
           format: date-time
@@ -3976,9 +3979,9 @@ components:
       additionalProperties: false
       properties:
         source:
-          const: demo
+          enum: [demo, broker]
         environment:
-          const: DEMO
+          enum: [DEMO, LIVE_READONLY]
         connectionId:
           type: string
           format: uuid

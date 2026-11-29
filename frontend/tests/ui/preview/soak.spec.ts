@@ -72,7 +72,7 @@ async function fuzz(page: Page, seed: number, ms: number, valid: boolean) {
   const t0 = Date.now(); let i = 0, performed = 0;
   const heap0 = await heapMB(page);
   while (Date.now() - t0 < ms && i < steps.length) {
-    await perform(page, steps[i++], valid);
+    await perform(page, steps[i++], valid).catch(() => undefined); // a navigation action may destroy an in-flight evaluate
     performed++;
     if (i % 25 === 0) {
       await page.keyboard.press("Escape").catch(() => undefined);

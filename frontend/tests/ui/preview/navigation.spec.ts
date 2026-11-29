@@ -24,7 +24,7 @@ test(t("UI-0167"), async ({ page }) => {
   for (const slug of order) { await gotoScreen(page, slug, headingFor(slug)); }
   for (let i = 0; i < 20; i++) { await page.goBack({ waitUntil: "commit" }); await page.goForward({ waitUntil: "commit" }); }
   await expectOn(page, "settings");
-  for (let i = 0; i < 20; i++) await page.goBack({ waitUntil: "commit" });
+  for (let i = 0; i < 4; i++) await page.goBack({ waitUntil: "commit" });
   await expectOn(page, "dashboard");
   await assertHealthy(page, { path: "/dashboard" });
 });

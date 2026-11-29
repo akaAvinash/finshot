@@ -21,6 +21,7 @@ Not wired into the app yet: the contract fixes `source: demo` and
 from __future__ import annotations
 
 import hashlib
+import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -60,6 +61,7 @@ KITE_CAPABILITIES: tuple[Capability, ...] = (
     "orders_read",
     "funds_read",
 )
+_DECIMAL = re.compile(r"-?[0-9]{1,15}(\.[0-9]{1,6})?")
 _BY_SYMBOL = {symbol: instrument for instrument, symbol in KITE_SYMBOLS.items()}
 _ORDER_TYPES = {"MARKET": "market", "LIMIT": "limit", "SL-M": "stop", "SL": "stop_limit"}
 _OPEN_STATUSES = {
@@ -75,13 +77,21 @@ _OPEN_STATUSES = {
 
 def decimal_string(value: Any) -> str:
     """A contract `DecimalString`: at most six decimals, no exponent."""
+    if isinstance(value, bool):
+        raise BrokerMalformedResponseError("bad number")
     try:
-        number = Decimal(str(value)).quantize(Decimal("0.000001"))
+        number = Decimal(str(value))
+        if not number.is_finite():
+            raise BrokerMalformedResponseError("bad number")
+        number = number.quantize(Decimal("0.000001"))
     except (InvalidOperation, ValueError):
         raise BrokerMalformedResponseError("bad number") from None
     text = format(number, "f")
     text = text.rstrip("0").rstrip(".") if "." in text else text
-    return "0" if text in {"-0", ""} else text
+    text = "0" if text in {"-0", ""} else text
+    if not _DECIMAL.fullmatch(text):
+        raise BrokerMalformedResponseError("number out of range")
+    return text
 
 
 def next_expiry(now: datetime) -> datetime:
@@ -229,12 +239,14 @@ class KiteBrokerAdapter:
         if provider != "zerodha" or params.get("status") != "success" or not request_token:
             raise BrokerAuthorizationFailedError("the login was not completed")
         checksum = hashlib.sha256(f"{self._key}{request_token}{self._secret}".encode()).hexdigest()
-        body = await self._request(
-            "POST",
-            "/session/token",
-            data={"api_key": self._key, "request_token": request_token, "checksum": checksum},
-            auth=False,
-            login=True,
+        body = _mapping(
+            await self._request(
+                "POST",
+                "/session/token",
+                data={"api_key": self._key, "request_token": request_token, "checksum": checksum},
+                token=None,
+                login=True,
+            )
         )
         try:
             token = body["access_token"]
@@ -243,13 +255,20 @@ class KiteBrokerAdapter:
             raise BrokerMalformedResponseError("bad session") from None
         if not isinstance(token, str) or not token or not user_id:
             raise BrokerMalformedResponseError("bad session")
-        write_token_file(self._token_file, token)
+        # Not written yet: the service publishes it only after it accepts the
+        # account, so a rejected reconnect leaves the current token in place.
         return AccountGrant(
             masked_account_id=mask(user_id),
             scopes=KITE_CAPABILITIES,
             expires_at=next_expiry(now),
             account_ref=user_id,
+            credential=token,
         )
+
+    async def publish(self, provider: str, grant: AccountGrant) -> None:
+        if provider != "zerodha" or not grant.credential:
+            raise BrokerMalformedResponseError("nothing to publish")
+        write_token_file(self._token_file, grant.credential)
 
     async def fetch_portfolio(
         self,
@@ -260,20 +279,25 @@ class KiteBrokerAdapter:
     ) -> PortfolioData:
         if provider != "zerodha":
             raise BrokerCapabilityUnsupportedError("unknown provider")
-        profile = await self._request("GET", "/user/profile")
+        # One token for the whole fetch: a login that replaces the file midway
+        # cannot mix another account's sections into this one.
+        token = self._token()
+        profile = _mapping(await self._request("GET", "/user/profile", token=token))
         if str(profile.get("user_id")) != account_ref:
             # The shared token now belongs to another account.
             raise BrokerAuthInvalidError("account mismatch")
         holdings = positions = orders = funds = None
         if "holdings_read" in capabilities:
-            holdings = [map_holding(i) for i in await self._list("/portfolio/holdings")]
+            holdings = [map_holding(i) for i in await self._list("/portfolio/holdings", token)]
         if "positions_read" in capabilities:
-            body = await self._request("GET", "/portfolio/positions")
+            body = _mapping(await self._request("GET", "/portfolio/positions", token=token))
             positions = [map_position(i) for i in _items(body.get("net"))]
         if "orders_read" in capabilities:
-            orders = [map_order(i) for i in await self._list("/orders")]
+            orders = [map_order(i) for i in await self._list("/orders", token)]
         if "funds_read" in capabilities:
-            funds = map_funds(await self._request("GET", "/user/margins/equity"))
+            funds = map_funds(
+                _mapping(await self._request("GET", "/user/margins/equity", token=token))
+            )
         return PortfolioData(
             account_ref=account_ref,
             holdings=holdings,
@@ -291,8 +315,8 @@ class KiteBrokerAdapter:
     async def fetch_account(self, provider: BrokerId, masked_account_id: str) -> AccountData:
         raise BrokerCapabilityUnsupportedError("the one-step demo flow does not exist here")
 
-    async def _list(self, path: str) -> list[Mapping[str, Any]]:
-        return _items(await self._request("GET", path))
+    async def _list(self, path: str, token: str) -> list[Mapping[str, Any]]:
+        return _items(await self._request("GET", path, token=token))
 
     def _token(self) -> str:
         try:
@@ -309,14 +333,14 @@ class KiteBrokerAdapter:
         path: str,
         *,
         data: Mapping[str, str] | None = None,
-        auth: bool = True,
+        token: str | None,
         login: bool = False,
     ) -> Any:
         if method not in {"GET", "POST"} or (method == "POST" and path != "/session/token"):
             raise BrokerCapabilityUnsupportedError("read-only adapter")
         headers = {"X-Kite-Version": "3"}
-        if auth:
-            headers["Authorization"] = f"token {self._key}:{self._token()}"
+        if token is not None:
+            headers["Authorization"] = f"token {self._key}:{token}"
         try:
             async with self._client_factory() as client:
                 response = await client.request(
@@ -339,6 +363,12 @@ class KiteBrokerAdapter:
             return response.json()["data"]
         except (ValueError, KeyError, TypeError):
             raise BrokerMalformedResponseError("bad body") from None
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    if not isinstance(value, dict):
+        raise BrokerMalformedResponseError("bad object")
+    return value
 
 
 def _items(value: Any) -> list[Mapping[str, Any]]:

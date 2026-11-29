@@ -29,7 +29,7 @@ _PROVIDER_FORMAT = "provider ~ '^[a-z][a-z0-9_-]{1,31}$'"
 
 
 class BrokerConnection(Base):
-    """A current demo connection. Deleted on disconnect; history stays in
+    """A current broker connection (DEMO or LIVE_READONLY). Deleted on disconnect; history stays in
     broker_events. Holds no tokens or credentials. `account_ref` is the
     provider's own account reference (never shown); authorizing the same
     account again renews the same row. `portfolio` is what the last sync
@@ -45,7 +45,7 @@ class BrokerConnection(Base):
             "status_reason IS NULL OR status_reason = 'AUTH_INVALIDATED'",
             name="status_reason_valid",
         ),
-        CheckConstraint("environment = 'DEMO'", name="environment_demo"),
+        CheckConstraint("environment IN ('DEMO', 'LIVE_READONLY')", name="environment_valid"),
         CheckConstraint("expires_at > connected_at", name="expiry_after_connect"),
     )
 
@@ -54,7 +54,7 @@ class BrokerConnection(Base):
     )
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     provider: Mapped[str] = mapped_column(String(32))
-    environment: Mapped[str] = mapped_column(String(8), server_default="DEMO")
+    environment: Mapped[str] = mapped_column(String(16), server_default="DEMO")
     account_ref: Mapped[str] = mapped_column(String(64))
     masked_account_id: Mapped[str] = mapped_column(String(32))
     status_reason: Mapped[str | None] = mapped_column(String(16))

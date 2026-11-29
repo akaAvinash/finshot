@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 import structlog
-from sqlalchemy import ColumnElement, delete, func, not_, select, true, update
+from sqlalchemy import ColumnElement, delete, func, not_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.alerts import producer as alerts
@@ -340,7 +340,12 @@ class BrokerConnectionService:
                         )
                         if (held or 0) >= max_connections:
                             raise _limit()
-                        row = BrokerConnection(id=uuid.uuid4(), user_id=user_id, provider=provider)
+                        row = BrokerConnection(
+                            id=uuid.uuid4(),
+                            user_id=user_id,
+                            provider=provider,
+                            environment="LIVE_READONLY" if self._live() else "DEMO",
+                        )
                         db.add(row)
                 row.account_ref = account_ref
                 row.masked_account_id = grant.masked_account_id
@@ -352,6 +357,15 @@ class BrokerConnectionService:
                 row.portfolio = None
                 await db.flush()
                 connection_id = row.id
+                # Publish any credential only now that the account, state and
+                # limit are accepted; a failure rolls the connection back.
+                try:
+                    await adapter.publish(provider, grant)
+                except Exception as exc:
+                    logger.warning(
+                        "broker_publish_failed", provider=provider, error=type(exc).__name__
+                    )
+                    raise unavailable() from None
                 _record(
                     db, user_id, connection_id, provider, action, now, self._environment(provider)
                 )
@@ -510,10 +524,8 @@ class BrokerConnectionService:
                     .where(
                         BrokerEvent.user_id == user_id,
                         BrokerEvent.connection_id.not_in(
-                            select(BrokerConnection.id).where(_demo_row())
-                        )
-                        if live
-                        else true(),
+                            select(BrokerConnection.id).where(not_(_visible(live)))
+                        ),
                     )
                     .order_by(BrokerEvent.seq.desc())
                     .limit(MAX_EVENTS)
@@ -622,19 +634,10 @@ def _record(
     return event_id
 
 
-# Demo connections keep the provider's fixed display mask as their account_ref;
-# real Zerodha refs are alphanumeric user ids. In live mode a pre-existing demo
-# row stays in the database untouched but is hidden from every live view and
-# does not count against the connection limit.
-_DEMO_REF = r"^•••• [0-9]{4}$"
-
-
-def _demo_row() -> ColumnElement[bool]:
-    return BrokerConnection.account_ref.regexp_match(_DEMO_REF)
-
-
 def _visible(live: bool) -> ColumnElement[bool]:
-    return not_(_demo_row()) if live else true()
+    """Only the connections of the mode the server runs in: live rows are
+    hidden in demo mode and demo rows in live mode. Nothing is deleted."""
+    return BrokerConnection.environment == ("LIVE_READONLY" if live else "DEMO")
 
 
 async def _owned(

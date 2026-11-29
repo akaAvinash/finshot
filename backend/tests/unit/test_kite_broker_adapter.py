@@ -213,6 +213,9 @@ async def test_exchange_stores_token_server_side_only(tmp_path: Path) -> None:
     routes = {("POST", "/session/token"): {"access_token": "new-tok", "user_id": "AB1234"}}
     adapter, token = make(tmp_path, routes, seen)
     grant = await adapter.exchange("zerodha", {"status": "success", "request_token": "rt"}, NOW)
+    # Staged, not written: the service publishes only an accepted grant.
+    assert token.read_text() == "tok-789" and grant.credential == "new-tok"
+    await adapter.publish("zerodha", grant)
     assert token.read_text() == "new-tok" and token.stat().st_mode & 0o777 == 0o600
     assert grant.account_ref == "AB1234" and grant.masked_account_id.startswith("•••• ")
     assert "new-tok" not in repr(grant) and "rt" not in repr(grant)
@@ -242,7 +245,7 @@ def test_adapter_has_no_write_methods_and_blocks_other_requests(tmp_path: Path) 
         with pytest.raises(BrokerCapabilityUnsupportedError):
             import asyncio
 
-            asyncio.run(adapter._request(method, path))
+            asyncio.run(adapter._request(method, path, token="t"))
 
 
 @pytest.mark.parametrize(
@@ -271,3 +274,47 @@ def test_kite_broker_needs_owner_and_credentials(make_settings: Any) -> None:
         market_stream_owner_user_id=str(OWNER),
     )
     assert settings.broker_provider == "kite"
+
+
+@pytest.mark.parametrize("raw", ["1000000000000000", "NaN", "sNaN", "Infinity", True, "abc"])
+def test_decimal_string_rejects_values_outside_the_contract(raw: object) -> None:
+    with pytest.raises(BrokerMalformedResponseError):
+        kite.decimal_string(raw)
+
+
+@pytest.mark.parametrize("path", ["/user/profile", "/portfolio/positions", "/user/margins/equity"])
+async def test_non_object_bodies_are_malformed(tmp_path: Path, path: str) -> None:
+    adapter, _ = make(tmp_path, {**FULL, ("GET", path): []})
+    with pytest.raises(BrokerMalformedResponseError):
+        await adapter.fetch_portfolio("zerodha", "AB1234", KITE_CAPABILITIES, NOW)
+
+
+async def test_one_token_is_used_for_the_whole_fetch(tmp_path: Path) -> None:
+    seen: list[httpx.Request] = []
+    token_file = tmp_path / "token"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/user/profile":
+            # Another login replaces the shared token right after the check.
+            token_file.write_text("other-account-token")
+        return httpx.Response(200, json={"data": FULL[(request.method, request.url.path)]})
+
+    token_file.write_text("tok-789")
+    adapter = KiteBrokerAdapter(
+        api_key="key-123",
+        api_secret="secret-456",
+        token_file=str(token_file),
+        owner_user_id=OWNER,
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    await adapter.fetch_portfolio("zerodha", "AB1234", KITE_CAPABILITIES, NOW)
+    assert {r.headers["Authorization"] for r in seen} == {"token key-123:tok-789"}
+
+
+async def test_publish_without_a_credential_is_refused(tmp_path: Path) -> None:
+    adapter, token = make(tmp_path, {})
+    grant = kite.AccountGrant("•••• 0001", KITE_CAPABILITIES, NOW, "AB1234")
+    with pytest.raises(BrokerMalformedResponseError):
+        await adapter.publish("zerodha", grant)
+    assert token.read_text() == "tok-789"

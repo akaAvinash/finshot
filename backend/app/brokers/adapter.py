@@ -91,6 +91,9 @@ class AccountGrant:
     scopes: tuple[Capability, ...]
     expires_at: datetime
     account_ref: str = ""
+    # A server-side credential to store once the service accepts the grant.
+    # Never logged, compared or sent to a client.
+    credential: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +142,10 @@ class BrokerAdapter(Protocol):
     ) -> PortfolioData: ...
 
     async def revoke(self, provider: str, account_ref: str) -> None: ...
+
+    async def publish(self, provider: str, grant: AccountGrant) -> None:
+        """Store the grant's credential after the service accepted it."""
+        ...
 
     async def authorize(self, provider: BrokerId, now: datetime) -> AccountGrant: ...
 
@@ -200,6 +207,9 @@ class DemoBrokerAdapter:
         )
 
     async def revoke(self, provider: str, account_ref: str) -> None:
+        return None
+
+    async def publish(self, provider: str, grant: AccountGrant) -> None:
         return None
 
     async def authorize(self, provider: BrokerId, now: datetime) -> AccountGrant:

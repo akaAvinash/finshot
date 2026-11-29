@@ -105,15 +105,18 @@ def create_app(
             stepup=app.state.stepup,
         )
         app.state.phone_change = PhoneChangeService(app.state.auth)
+        adapter = _broker_adapter(settings, broker_adapter)
         app.state.brokers = BrokerService(
             session_factory=app.state.session_factory,
-            adapter=_broker_adapter(settings, broker_adapter),
+            # The deprecated one-step preview routes are demo only: with a live
+            # provider they answer 503 and never see or delete any row.
+            adapter=adapter if settings.broker_provider == "demo" else None,
             clock=clock,
             timeout_seconds=settings.broker_timeout_seconds,
         )
         app.state.broker_connections = BrokerConnectionService(
             session_factory=app.state.session_factory,
-            adapter=app.state.brokers._adapter,
+            adapter=adapter,
             clock=clock,
             timeout_seconds=settings.broker_timeout_seconds,
             callback_path=settings.broker_callback_path,

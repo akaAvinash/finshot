@@ -47,7 +47,7 @@ test("redeems a tester invite once, enforces the UI scope, and handles revocatio
   await page.goto("/brokers/callback");
   await expect(page).toHaveURL(/\/brokers$/);
   await expect(page.getByRole("heading", { name: "Broker connections" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Connect demo" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Add broker", exact: true })).toHaveCount(0);
 
   await page.goto("/auto-trading");
   await expect(page.getByText("Tester accounts have read-only access to paper limits.")).toBeVisible();

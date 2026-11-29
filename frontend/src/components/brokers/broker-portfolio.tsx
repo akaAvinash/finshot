@@ -23,6 +23,19 @@ function PortfolioSection({ title, columns, rows }: { title: string; columns: st
   </section>;
 }
 
+export function BrokerPortfolioSections({ data }: { data: BrokerPortfolio }) {
+  return <>
+    <PortfolioSection title="Funds (INR)" columns={["Available", "Used", "Total"]}
+      rows={data.funds && [[data.funds.available, data.funds.used, data.funds.total]]} />
+    <PortfolioSection title="Holdings" columns={["Instrument", "Quantity", "Average price", "Last price"]}
+      rows={data.holdings?.map((row) => [row.instrument.providerSymbol, row.quantity, row.averagePrice, row.lastPrice ?? "—"]) ?? null} />
+    <PortfolioSection title="Positions" columns={["Instrument", "Product", "Quantity", "Average price", "Realised P&L", "Unrealised P&L"]}
+      rows={data.positions?.map((row) => [row.instrument.providerSymbol, row.product, row.quantity, row.averagePrice, row.realisedPnl, row.unrealisedPnl]) ?? null} />
+    <PortfolioSection title="Orders" columns={["Instrument", "Side", "Quantity", "Filled", "Price", "Status"]}
+      rows={data.orders?.map((row) => [row.instrument.providerSymbol, row.side, row.quantity, row.filledQuantity, row.price ?? "—", row.status]) ?? null} />
+  </>;
+}
+
 export function BrokerPortfolioPanel({ connectionId, account, onClose }: { connectionId: string; account: string; onClose: () => void }) {
   const [result, setResult] = useState<{ data: BrokerPortfolio } | { error: string }>();
   const [attempt, setAttempt] = useState(0);
@@ -42,20 +55,15 @@ export function BrokerPortfolioPanel({ connectionId, account, onClose }: { conne
       <h2 id="broker-portfolio" className="font-semibold">Stored portfolio · {account}</h2>
       <Button variant="ghost" size="sm" onClick={onClose}>Close portfolio</Button>
     </div>
-    {!result && <p role="status" className="text-sm text-muted-foreground">Loading demo portfolio…</p>}
+    {!result && <p role="status" className="text-sm text-muted-foreground">Loading portfolio…</p>}
     {result && "error" in result && <div className="space-y-2"><p role="alert" className="text-sm text-negative">{result.error}</p>
       <Button variant="outline" size="sm" onClick={() => { setResult(undefined); setAttempt((value) => value + 1); }}>Retry portfolio</Button>
     </div>}
     {data && <>
-      <p className="text-sm text-muted-foreground">{data.asOf ? <>Read-only demo snapshot · <time dateTime={data.asOf}>{formatBrokerTime(data.asOf)}</time></> : "Sync the account to populate the demo portfolio."}</p>
-      <PortfolioSection title="Funds (INR)" columns={["Available", "Used", "Total"]}
-        rows={data.funds && [[data.funds.available, data.funds.used, data.funds.total]]} />
-      <PortfolioSection title="Holdings" columns={["Instrument", "Quantity", "Average price", "Last price"]}
-        rows={data.holdings?.map((row) => [row.instrument.providerSymbol, row.quantity, row.averagePrice, row.lastPrice ?? "—"]) ?? null} />
-      <PortfolioSection title="Positions" columns={["Instrument", "Product", "Quantity", "Average price", "Realised P&L", "Unrealised P&L"]}
-        rows={data.positions?.map((row) => [row.instrument.providerSymbol, row.product, row.quantity, row.averagePrice, row.realisedPnl, row.unrealisedPnl]) ?? null} />
-      <PortfolioSection title="Orders" columns={["Instrument", "Side", "Quantity", "Filled", "Price", "Status"]}
-        rows={data.orders?.map((row) => [row.instrument.providerSymbol, row.side, row.quantity, row.filledQuantity, row.price ?? "—", row.status]) ?? null} />
+      <p className="text-sm text-muted-foreground">{data.asOf ? <>
+        {data.environment === "LIVE_READONLY" ? "Read-only broker snapshot" : "Read-only demo snapshot"} · <time dateTime={data.asOf}>{formatBrokerTime(data.asOf)}</time>
+      </> : data.environment === "LIVE_READONLY" ? "Sync the account to load your holdings and positions." : "Sync the account to populate the demo portfolio."}</p>
+      <BrokerPortfolioSections data={data} />
     </>}
   </Card>;
 }

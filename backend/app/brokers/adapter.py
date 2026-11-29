@@ -11,6 +11,7 @@ deprecated `/brokers/preview` endpoints."""
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -67,6 +68,15 @@ class ProviderSpec:
     capabilities: tuple[Capability, ...]
     max_connections: int = 1
     available: bool = True
+    # DEMO adapters make no network calls. LIVE_READONLY reads a real account.
+    environment: Literal["DEMO", "LIVE_READONLY"] = "DEMO"
+    # None: any signed-in user. A set: only these users may see it as available.
+    allowed_user_ids: frozenset[uuid.UUID] | None = None
+
+    def usable_by(self, user_id: uuid.UUID) -> bool:
+        return self.available and (
+            self.allowed_user_ids is None or user_id in self.allowed_user_ids
+        )
 
 
 @dataclass(frozen=True, slots=True)

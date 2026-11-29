@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import sys
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from app.brokers.adapter import (
 )
 from app.brokers.kite import KITE_CAPABILITIES, KiteBrokerAdapter
 
+OWNER = uuid.UUID("00000000-0000-0000-0000-0000000000aa")
 NOW = datetime(2026, 12, 2, 4, 0, tzinfo=UTC)  # 09:30 IST
 SECRET_VALUES = ("key-123", "secret-456", "tok-789")
 
@@ -45,6 +47,7 @@ def make(
         api_key="key-123",
         api_secret="secret-456",
         token_file=str(token),
+        owner_user_id=OWNER,
         client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     return adapter, token
@@ -247,3 +250,24 @@ def test_adapter_has_no_write_methods_and_blocks_other_requests(tmp_path: Path) 
 )
 def test_decimal_string_matches_contract_pattern(raw: object, text: str) -> None:
     assert kite.decimal_string(raw) == text
+
+
+def test_provider_is_live_readonly_and_owner_only(tmp_path: Path) -> None:
+    adapter, _ = make(tmp_path, {})
+    (spec,) = adapter.providers()
+    assert spec.environment == "LIVE_READONLY" and spec.max_connections == 1
+    assert spec.usable_by(OWNER)
+    assert not spec.usable_by(uuid.UUID(int=7))
+
+
+def test_kite_broker_needs_owner_and_credentials(make_settings: Any) -> None:
+    with pytest.raises(ValueError, match="BROKER_PROVIDER=kite needs"):
+        make_settings(broker_provider="kite")
+    settings = make_settings(
+        broker_provider="kite",
+        kite_api_key="k",
+        kite_api_secret="s",
+        kite_access_token_file="/run/kite/access-token",
+        market_stream_owner_user_id=str(OWNER),
+    )
+    assert settings.broker_provider == "kite"

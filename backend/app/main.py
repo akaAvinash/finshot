@@ -107,11 +107,7 @@ def create_app(
         app.state.phone_change = PhoneChangeService(app.state.auth)
         app.state.brokers = BrokerService(
             session_factory=app.state.session_factory,
-            adapter=(
-                (broker_adapter or DemoBrokerAdapter())
-                if settings.broker_provider == "demo"
-                else None
-            ),
+            adapter=_broker_adapter(settings, broker_adapter),
             clock=clock,
             timeout_seconds=settings.broker_timeout_seconds,
         )
@@ -342,6 +338,28 @@ def _build_stream_source(settings: Settings, clock: Clock) -> TickSource:
             clock=clock,
         )
     return MockTickSource(clock, tick_seconds=settings.market_stream_mock_tick_seconds)
+
+
+def _broker_adapter(settings: Settings, injected: BrokerAdapter | None) -> BrokerAdapter | None:
+    if settings.broker_provider == "demo":
+        return injected or DemoBrokerAdapter()
+    if settings.broker_provider == "kite":
+        from app.brokers.kite import KiteBrokerAdapter
+
+        if not (
+            settings.kite_api_key
+            and settings.kite_api_secret
+            and settings.kite_access_token_file
+            and settings.market_stream_owner_user_id
+        ):  # pragma: no cover
+            raise RuntimeError("Kite broker is not configured")  # settings validate this
+        return KiteBrokerAdapter(
+            api_key=settings.kite_api_key.get_secret_value(),
+            api_secret=settings.kite_api_secret.get_secret_value(),
+            token_file=settings.kite_access_token_file,
+            owner_user_id=settings.market_stream_owner_user_id,
+        )
+    return None
 
 
 def _drop_generated_422(app: FastAPI) -> None:

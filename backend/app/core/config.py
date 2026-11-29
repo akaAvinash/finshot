@@ -187,7 +187,7 @@ class Settings(BaseSettings):
     # "demo": simulated, per-user connections with no provider requests.
     # "disabled": every broker endpoint returns 503 BROKER_UNAVAILABLE.
     # Live broker adapters need a separately approved phase.
-    broker_provider: Literal["demo", "disabled"] = "demo"
+    broker_provider: Literal["demo", "kite", "disabled"] = "demo"
     broker_timeout_seconds: float = Field(default=5.0, gt=0, le=30)
     # The app's own callback page a provider returns the browser to. A path on
     # the app's origin, never a full URL.
@@ -428,6 +428,19 @@ class Settings(BaseSettings):
             ]
             if missing:
                 raise ValueError(f"MARKET_STREAM_PROVIDER=kite needs {', '.join(missing)}")
+        if self.broker_provider == "kite":
+            missing = [
+                name
+                for name, value in (
+                    ("KITE_API_KEY", self.kite_api_key),
+                    ("KITE_API_SECRET", self.kite_api_secret),
+                    ("KITE_ACCESS_TOKEN_FILE", self.kite_access_token_file),
+                    ("MARKET_STREAM_OWNER_USER_ID", self.market_stream_owner_user_id),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(f"BROKER_PROVIDER=kite needs {', '.join(missing)}")
         return self
 
     @model_validator(mode="after")

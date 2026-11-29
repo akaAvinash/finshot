@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import inspect
 import re
+import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,6 +42,7 @@ def kite(tmp_path: Path) -> tuple[BrokerAdapter, str]:
         api_key="k",
         api_secret="s",
         token_file=str(token),
+        owner_user_id=uuid.UUID(int=1),
         client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     return adapter, "AB1234"

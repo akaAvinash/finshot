@@ -148,6 +148,10 @@ class BrokerConnectionService:
         # Test seam: after the provider exchange, before the state is claimed.
         self._after_exchange: Callable[[], None] | None = None
 
+    def _environment(self, provider: str) -> str:
+        spec = _spec(self._require_adapter(), provider)
+        return spec.environment if spec else "DEMO"
+
     def _require_adapter(self) -> BrokerAdapter:
         if self._adapter is None:
             raise unavailable()
@@ -176,7 +180,15 @@ class BrokerConnectionService:
                 sections[name] = None if name == "funds" else []
             else:
                 sections[name] = stored.get(name)
-        return PortfolioOut(connection_id=row.id, as_of=row.last_synced_at, **sections)
+        spec = _spec(self._require_adapter(), row.provider)
+        live = spec is not None and spec.environment == "LIVE_READONLY"
+        return PortfolioOut(
+            source="broker" if live else "demo",
+            environment="LIVE_READONLY" if live else "DEMO",
+            connection_id=row.id,
+            as_of=row.last_synced_at,
+            **sections,
+        )
 
     # --- step 1 ----------------------------------------------------------------
 
@@ -197,11 +209,11 @@ class BrokerConnectionService:
                     raise not_found()
                 provider = row.provider
                 spec = _spec(adapter, provider)
-                if spec is None or not spec.available:
+                if spec is None or not spec.usable_by(user_id):
                     raise _provider_unavailable()
             else:
                 spec = _spec(adapter, provider_id or "")
-                if spec is None or not spec.available:
+                if spec is None or not spec.usable_by(user_id):
                     raise _provider_unavailable()
                 provider = spec.id
                 held = await db.scalar(
@@ -261,6 +273,9 @@ class BrokerConnectionService:
             if pending is None:
                 raise authorization_invalid()
             provider, bound_connection = pending.provider, pending.connection_id
+        spec_now = _spec(adapter, provider)
+        if spec_now is None or not spec_now.usable_by(user_id):
+            raise _provider_unavailable()
         try:
             async with asyncio.timeout(self._timeout):
                 grant = await adapter.exchange(provider, params, now)
@@ -328,7 +343,9 @@ class BrokerConnectionService:
                 row.portfolio = None
                 await db.flush()
                 connection_id = row.id
-                _record(db, user_id, connection_id, provider, action, now)
+                _record(
+                    db, user_id, connection_id, provider, action, now, self._environment(provider)
+                )
         async with self._factory() as fresh:
             snapshot = await self._snapshot(fresh, adapter, user_id, self._clock())
         return AuthorizationResultOut(connection_id=connection_id, snapshot=snapshot)
@@ -407,13 +424,15 @@ class BrokerConnectionService:
                 if invalidated:
                     # Keep the status change: commit it, then answer 409.
                     row.status_reason = "AUTH_INVALIDATED"
-                    _record(db, user_id, row.id, provider, "expire", now)
+                    _record(
+                        db, user_id, row.id, provider, "expire", now, self._environment(provider)
+                    )
                     await alerts.record(
                         db,
                         user_id=user_id,
                         kind="BROKER_CONNECTION_EXPIRED",
                         dedupe_key=f"broker-invalidated:{row.id}:{now.isoformat()}",
-                        message=f"The demo {provider} sign-in was ended by the broker. "
+                        message=f"The {provider} sign-in was ended by the broker. "
                         "Reconnect it to sync again.",
                         at=now,
                         link=("broker-connection", str(row.id)),
@@ -421,7 +440,7 @@ class BrokerConnectionService:
                 elif data is not None:
                     row.portfolio = _stored(data, scopes)
                     row.last_synced_at = now
-                    _record(db, user_id, row.id, provider, "sync", now)
+                    _record(db, user_id, row.id, provider, "sync", now, self._environment(provider))
         if invalidated:
             raise _auth_expired()
 
@@ -434,13 +453,15 @@ class BrokerConnectionService:
                 if row is None:
                     raise not_found()
                 account_ref = row.account_ref
-                event_id = _record(db, user_id, row.id, provider, "disconnect", now)
+                event_id = _record(
+                    db, user_id, row.id, provider, "disconnect", now, self._environment(provider)
+                )
                 await alerts.record(
                     db,
                     user_id=user_id,
                     kind="BROKER_DISCONNECTED",
                     dedupe_key=f"broker-disconnected:{event_id}",
-                    message=f"The demo {provider} connection was disconnected.",
+                    message=f"The {provider} connection was disconnected.",
                     at=now,
                     link=("broker-connection", str(row.id)),
                 )
@@ -497,7 +518,10 @@ class BrokerConnectionService:
                     last_synced_at=row.last_synced_at,
                 )
             )
+        live = any(p.environment == "LIVE_READONLY" for p in adapter.providers())
         return SnapshotOut(
+            source="broker" if live else "demo",
+            environment="LIVE_READONLY" if live else "DEMO",
             as_of=now,
             providers=[
                 ProviderOut(
@@ -505,7 +529,8 @@ class BrokerConnectionService:
                     display_name=p.display_name,
                     capabilities=list(p.capabilities),
                     max_connections=p.max_connections,
-                    available=p.available,
+                    available=p.usable_by(user_id),
+                    environment=p.environment,
                 )
                 for p in adapter.providers()
             ],
@@ -553,6 +578,7 @@ def _record(
     provider: str,
     action: str,
     now: datetime,
+    environment: str = "DEMO",
 ) -> uuid.UUID:
     event_id = uuid.uuid4()
     db.add(
@@ -572,7 +598,7 @@ def _record(
                 actor=f"user:{user_id}",
                 action=f"broker.{action}",
                 resource=f"broker:{provider}",
-                metadata_redacted={"environment": "DEMO", "connectionId": str(connection_id)},
+                metadata_redacted={"environment": environment, "connectionId": str(connection_id)},
                 created_at=now,
             )
         )

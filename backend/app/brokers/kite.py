@@ -21,6 +21,7 @@ Not wired into the app yet: the contract fixes `source: demo` and
 from __future__ import annotations
 
 import hashlib
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -193,15 +194,26 @@ class KiteBrokerAdapter:
         api_key: str,
         api_secret: str,
         token_file: str,
+        owner_user_id: uuid.UUID,
         client_factory: Callable[[], httpx.AsyncClient] | None = None,
     ) -> None:
         self._key = api_key
         self._secret = api_secret
         self._token_file = Path(token_file)
+        self._owner = owner_user_id
         self._client_factory = client_factory or (lambda: httpx.AsyncClient(timeout=10.0))
 
     def providers(self) -> Sequence[ProviderSpec]:
-        return (ProviderSpec("zerodha", "Zerodha", KITE_CAPABILITIES, max_connections=1),)
+        return (
+            ProviderSpec(
+                "zerodha",
+                "Zerodha",
+                KITE_CAPABILITIES,
+                max_connections=1,
+                environment="LIVE_READONLY",
+                allowed_user_ids=frozenset({self._owner}),
+            ),
+        )
 
     def authorize_url(self, provider: str, state: str, callback_path: str) -> str:
         if provider != "zerodha":

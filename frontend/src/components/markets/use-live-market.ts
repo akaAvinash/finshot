@@ -64,17 +64,18 @@ export function useLiveMarket(enabled: boolean, instrumentId: string, request: C
       publish(connection);
     }
 
-    async function revalidateSession() {
+    async function revalidateSession(attempt = 0) {
       const session = await checkMarketStreamSession(AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]));
       if (abort.signal.aborted) return;
       if (session === "signed-out" || session === "forbidden") return stop(session);
-      if (session === "unknown") return scheduleRetry(revalidateSession);
-      connect();
+      if (session === "eligible") return scheduleReconnect();
+      if (attempt >= retryDelays.length) return publish("disconnected");
+      retryTimer = setTimeout(() => void revalidateSession(attempt + 1), retryDelays[attempt]);
     }
 
-    function scheduleRetry(action: () => void) {
+    function scheduleReconnect() {
       if (attempts >= retryDelays.length) return publish("disconnected");
-      retryTimer = setTimeout(action, retryDelays[attempts++]);
+      retryTimer = setTimeout(connect, retryDelays[attempts++]);
     }
 
     function reconnect(code: number) {
@@ -83,7 +84,8 @@ export function useLiveMarket(enabled: boolean, instrumentId: string, request: C
       if (code !== 1006 && code !== 1012 && code !== 1013) return publish("disconnected");
 
       publish("reconnecting");
-      scheduleRetry(code === 1006 ? revalidateSession : connect);
+      if (code === 1006) void revalidateSession();
+      else scheduleReconnect();
     }
 
     function disconnect(connection: WebSocket, code: number) {

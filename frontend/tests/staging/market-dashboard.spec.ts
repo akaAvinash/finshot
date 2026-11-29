@@ -58,6 +58,44 @@ test("retries session validation after a transport failure before reopening the 
   expect(sessionChecks).toBe(2);
 });
 
+test("clears the last chart if its session ends after the socket retry budget is used", async ({ page }) => {
+  const sockets: WebSocketRoute[] = [];
+  await page.routeWebSocket("**/api/v1/market/stream?*", (socket) => { sockets.push(socket); });
+  await page.route("**/api/v1/auth/me", (route) => route.fulfill({ status: 401, json: { code: "UNAUTHENTICATED" } }));
+  await signInStaging(page, "/markets", ownerPhone);
+  await page.clock.install();
+  await page.goto("/markets");
+  const chart = page.getByRole("region", { name: "NIFTY 50", exact: true });
+  const canvas = chart.getByRole("group", { name: "Market 15m candlestick chart" }).locator("canvas").first();
+  await expect.poll(() => sockets.length).toBe(1);
+  const instrumentId = "NSE:NIFTY50";
+  const asOf = await page.evaluate(() => new Date().toISOString());
+  const candle: MarketCandle = { time: asOf, open: 23110, high: 23800, low: 23100, close: 23450, volume: null };
+  const snapshot = JSON.stringify({ type: "snapshot", asOf,
+    quote: { instrumentId, price: candle.close, open: candle.open, high: candle.high, low: candle.low, previousClose: 23105,
+      change: 345, changePercent: 1.49, volume: null, trend: "up" },
+    history: { instrumentId, timeframe: "15m", source: "market", asOf, freshness: "fresh", candles: [candle] },
+  });
+  const status = JSON.stringify({ type: "status", state: "live", sentAt: asOf });
+  for (const [index, delay] of [1500, 3500, 7000].entries()) {
+    sockets[index].send(snapshot);
+    sockets[index].send(status);
+    await expect(chart.getByText("Live quotes")).toBeVisible();
+    await sockets[index].close({ code: 1012 });
+    await expect(chart.getByText("Market stream interrupted. Reconnecting…")).toBeVisible();
+    await page.clock.runFor(delay);
+    await expect.poll(() => sockets.length).toBe(index + 2);
+  }
+  sockets[3].send(snapshot);
+  sockets[3].send(status);
+  await expect(chart.getByText("Live quotes")).toBeVisible();
+  await expect(canvas).toBeVisible();
+  await sockets[3].close({ code: 1006 });
+  await expect(chart.getByText("Your session ended. Sign in again to view this chart.")).toBeVisible();
+  await expect(canvas).toHaveCount(0);
+  expect(sockets).toHaveLength(4);
+});
+
 test("renders owner snapshots, updates candles without replacing the chart, and reconnects", async ({ page }) => {
   const sockets: WebSocketRoute[] = [];
   const cancelled: WebSocketRoute[] = [];
@@ -103,6 +141,7 @@ test("renders owner snapshots, updates candles without replacing the chart, and 
     quote: quote("NSE:NIFTY50", 23510), candle: candle(23510) }));
   await expect(chart.getByText("₹23,510.00", { exact: true }).first()).toBeVisible();
   await expect(chart.getByRole("definition").filter({ hasText: "₹23,510.00" })).toBeVisible();
+  // The component suite also checks the data sent to the candlestick series.
   await expect(canvas).toHaveAttribute("data-original-canvas", "true");
 
   first.send(JSON.stringify({ type: "update", timeframe: "15m", asOf: new Date(candleTime - 60_000).toISOString(),

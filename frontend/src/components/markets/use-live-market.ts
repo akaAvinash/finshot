@@ -64,21 +64,26 @@ export function useLiveMarket(enabled: boolean, instrumentId: string, request: C
       publish(connection);
     }
 
-    async function reconnect(code: number) {
+    async function revalidateSession() {
+      const session = await checkMarketStreamSession(AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]));
+      if (abort.signal.aborted) return;
+      if (session === "signed-out" || session === "forbidden") return stop(session);
+      if (session === "unknown") return scheduleRetry(revalidateSession);
+      connect();
+    }
+
+    function scheduleRetry(action: () => void) {
+      if (attempts >= retryDelays.length) return publish("disconnected");
+      retryTimer = setTimeout(action, retryDelays[attempts++]);
+    }
+
+    function reconnect(code: number) {
       if (code === 4401) return stop("signed-out");
       if (code === 4403) return stop("forbidden");
       if (code !== 1006 && code !== 1012 && code !== 1013) return publish("disconnected");
 
       publish("reconnecting");
-      if (code === 1006) {
-        const session = await checkMarketStreamSession(AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]));
-        if (abort.signal.aborted) return;
-        if (session === "signed-out" || session === "forbidden") return stop(session);
-        if (session === "unknown") return publish("disconnected");
-      }
-
-      if (attempts >= retryDelays.length) return publish("disconnected");
-      retryTimer = setTimeout(connect, retryDelays[attempts++]);
+      scheduleRetry(code === 1006 ? revalidateSession : connect);
     }
 
     function disconnect(connection: WebSocket, code: number) {
@@ -86,7 +91,7 @@ export function useLiveMarket(enabled: boolean, instrumentId: string, request: C
       clearTimeout(watchdog);
       socket = undefined;
       connection.close();
-      void reconnect(code);
+      reconnect(code);
     }
 
     function connect() {

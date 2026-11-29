@@ -38,6 +38,26 @@ test("checks the FinShot session after a failed WebSocket upgrade and stops if s
   await expect(chart.getByRole("button", { name: "Retry stream" })).toHaveCount(0);
 });
 
+test("retries session validation after a transport failure before reopening the stream", async ({ page }) => {
+  const sockets: WebSocketRoute[] = [];
+  let sessionChecks = 0;
+  await page.routeWebSocket("**/api/v1/market/stream?*", (socket) => { sockets.push(socket); });
+  await page.route("**/api/v1/auth/me", async (route) => {
+    sessionChecks += 1;
+    if (sessionChecks === 1) await route.abort("internetdisconnected");
+    else await route.continue();
+  });
+  await signInStaging(page, "/markets", ownerPhone);
+  await page.goto("/markets");
+  await expect.poll(() => sockets.length).toBe(1);
+  await sockets[0].close({ code: 1006 });
+  await expect.poll(() => sessionChecks).toBe(1);
+  expect(sockets).toHaveLength(1);
+  await expect(page.getByText("Market stream interrupted. Reconnecting…")).toBeVisible();
+  await expect.poll(() => sockets.length).toBe(2);
+  expect(sessionChecks).toBe(2);
+});
+
 test("renders owner snapshots, updates candles without replacing the chart, and reconnects", async ({ page }) => {
   const sockets: WebSocketRoute[] = [];
   const cancelled: WebSocketRoute[] = [];

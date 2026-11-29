@@ -75,6 +75,7 @@ class BrokerEvent(Base):
             "action IN ('connect', 'reconnect', 'sync', 'disconnect', 'expire')",
             name="action_valid",
         ),
+        CheckConstraint("environment IN ('DEMO', 'LIVE_READONLY')", name="environment_valid"),
         Index("ix_broker_events_user_id_seq", "user_id", "seq"),
         Index(
             "uq_broker_events_expire",
@@ -95,6 +96,8 @@ class BrokerEvent(Base):
     connection_id: Mapped[uuid.UUID] = mapped_column(Uuid)
     provider: Mapped[str] = mapped_column(String(32))
     action: Mapped[str] = mapped_column(String(16))
+    # The mode the event happened in, kept after the connection is deleted.
+    environment: Mapped[str] = mapped_column(String(16), server_default="DEMO")
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

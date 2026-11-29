@@ -445,6 +445,7 @@ def test_check_constraints_keep_their_intended_names() -> None:
         "ck_broker_connections_expiry_after_connect",
         "ck_broker_events_provider_format",
         "ck_broker_events_action_valid",
+        "ck_broker_events_environment_valid",
     }
 
 

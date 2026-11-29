@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 import structlog
-from sqlalchemy import ColumnElement, delete, func, not_, select, update
+from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.alerts import producer as alerts
@@ -344,7 +344,7 @@ class BrokerConnectionService:
                             id=uuid.uuid4(),
                             user_id=user_id,
                             provider=provider,
-                            environment="LIVE_READONLY" if self._live() else "DEMO",
+                            environment=_mode(self._live()),
                         )
                         db.add(row)
                 row.account_ref = account_ref
@@ -523,9 +523,7 @@ class BrokerConnectionService:
                     select(BrokerEvent)
                     .where(
                         BrokerEvent.user_id == user_id,
-                        BrokerEvent.connection_id.not_in(
-                            select(BrokerConnection.id).where(not_(_visible(live)))
-                        ),
+                        BrokerEvent.environment == _mode(live),
                     )
                     .order_by(BrokerEvent.seq.desc())
                     .limit(MAX_EVENTS)
@@ -617,6 +615,7 @@ def _record(
             connection_id=connection_id,
             provider=provider,
             action=action,
+            environment=environment,
             at=now,
         )
     )
@@ -634,10 +633,14 @@ def _record(
     return event_id
 
 
+def _mode(live: bool) -> str:
+    return "LIVE_READONLY" if live else "DEMO"
+
+
 def _visible(live: bool) -> ColumnElement[bool]:
     """Only the connections of the mode the server runs in: live rows are
     hidden in demo mode and demo rows in live mode. Nothing is deleted."""
-    return BrokerConnection.environment == ("LIVE_READONLY" if live else "DEMO")
+    return BrokerConnection.environment == _mode(live)
 
 
 async def _owned(

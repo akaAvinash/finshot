@@ -46,6 +46,7 @@ class SwitchableAdapter(FlakyAdapter):
     def __init__(self) -> None:
         super().__init__()
         self.published: list[str] = []
+        self.fail_publish = False
 
     def providers(self) -> Sequence[ProviderSpec]:
         if not self.live:
@@ -67,6 +68,8 @@ class SwitchableAdapter(FlakyAdapter):
         )
 
     async def publish(self, provider: str, grant: AccountGrant) -> None:
+        if self.fail_publish:
+            raise OSError("token file is read-only")
         if grant.credential:
             self.published.append(grant.credential)
 
@@ -195,3 +198,43 @@ def test_kite_mode_is_owner_only_and_legacy_preview_is_off(
     assert provider["environment"] == "LIVE_READONLY" and provider["available"] is False
     refused = start(other, providerId="zerodha")
     assert refused.status_code == 400 and code(refused) == "BROKER_PROVIDER_UNAVAILABLE"
+
+
+def test_failed_credential_publication_connects_nothing(
+    user: Browser,
+    adapter: SwitchableAdapter,
+    contract: Any,
+) -> None:
+    adapter.live = True
+    adapter.fail_publish = True
+    refused = _live_connect(user, contract, providerId="zerodha")
+    assert refused.status_code == 503, refused.text
+    assert db_rows(db(), "SELECT id FROM broker_connections") == []
+    assert db_rows(db(), "SELECT id FROM broker_events") == []
+    assert db_rows(db(), "SELECT id FROM audit_events WHERE action LIKE 'broker.%'") == []
+    snapshot = user.get(BASE).json()
+    assert snapshot["connections"] == [] and snapshot["events"] == []
+
+    # Once publication works again the same user can connect.
+    adapter.fail_publish = False
+    assert _live_connect(user, contract, providerId="zerodha").status_code == 200
+
+
+def test_disconnected_live_history_stays_in_its_own_mode(
+    user: Browser,
+    adapter: SwitchableAdapter,
+    contract: Any,
+) -> None:
+    adapter.live = True
+    live_id = _live_connect(user, contract, providerId="zerodha").json()["connectionId"]
+    assert action(user, live_id, "disconnect").status_code == 200
+    assert db_rows(db(), "SELECT id FROM broker_connections") == []
+    live_events = user.get(BASE).json()["events"]
+    assert [e["action"] for e in live_events] == ["connect", "disconnect"]
+
+    # After a mode switch, the deleted live connection's history is not shown.
+    adapter.live = False
+    demo = user.get(BASE).json()
+    assert demo["source"] == "demo" and demo["events"] == []
+    rows = db_rows(db(), "SELECT DISTINCT environment FROM broker_events")
+    assert rows == [{"environment": "LIVE_READONLY"}]

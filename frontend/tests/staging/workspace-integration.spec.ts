@@ -19,10 +19,19 @@ test.beforeEach(async ({ request }) => {
 test("authorizes two same-provider accounts, persists actions by connection ID and shows the stored portfolio", async ({ page, context, request }) => {
   await signInStaging(page);
   expect((await request.post(`${fixture}/expire-step-up`)).status()).toBe(204);
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/brokers");
   const broker = page.getByRole("region", { name: "Sample Broker" });
-  await broker.getByRole("button", { name: "Connect demo" }).click();
-  const dialog = page.getByRole("dialog", { name: "Authorize Sample Broker?" });
+  const addBroker = page.getByRole("button", { name: "Add broker", exact: true });
+  await addBroker.click();
+  const dialog = page.getByRole("dialog", { name: "Add a demo broker" });
+  await expect(dialog).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(addBroker).toBeFocused();
+  await addBroker.click();
+  await expect(dialog.getByRole("button", { name: "Authorize demo account" })).toBeDisabled();
+  await dialog.getByLabel("Broker", { exact: true }).selectOption({ label: "Sample Broker" });
   await dialog.getByRole("button", { name: "Authorize demo account" }).click();
   await dialog.getByLabel("Authenticator code").fill("645721");
   await dialog.getByRole("button", { name: "Verify and continue" }).click();
@@ -39,11 +48,12 @@ test("authorizes two same-provider accounts, persists actions by connection ID a
   await expect(page).toHaveURL(/\/brokers$/);
   await expect(broker.getByText("•••• 0248")).toHaveCount(1);
 
-  await broker.getByRole("button", { name: "Connect demo" }).click();
+  await addBroker.click();
+  await dialog.getByLabel("Broker", { exact: true }).selectOption({ label: "Sample Broker" });
   await dialog.getByRole("button", { name: "Authorize demo account" }).click();
   await page.getByRole("button", { name: "Complete demo authorization" }).click();
   await expect(broker.getByText("•••• 0248")).toHaveCount(2);
-  await expect(broker.getByRole("button", { name: "Connect demo" })).toBeDisabled();
+  await expect(addBroker).toBeDisabled();
   await page.reload();
   await expect(broker.getByText("•••• 0248")).toHaveCount(2);
   const api = "/api/v1/broker-connections";

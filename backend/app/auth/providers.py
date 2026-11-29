@@ -46,9 +46,14 @@ def build_email_provider(
                 password=settings.smtp_password,
                 starttls=settings.smtp_starttls,
                 timeout=settings.smtp_timeout_seconds,
+                implicit_tls=settings.smtp_ssl,
             )
             return SmtpOtpProvider(
-                transport, sender=settings.smtp_from, timeout=settings.smtp_timeout_seconds
+                transport,
+                sender=settings.smtp_from,
+                timeout=settings.smtp_timeout_seconds,
+                public_origin=settings.public_origin,
+                ttl_seconds=settings.otp_ttl_seconds,
             )
         case _:
             return DisabledOtpProvider()

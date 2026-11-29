@@ -125,8 +125,10 @@ def test_smtp_provider_sends_the_code_to_the_destination() -> None:
     provider = SmtpOtpProvider(transport, sender="noreply@example.com", timeout=1)
     run(provider.deliver("alice@example.com", "246810"))
     message = transport.messages[0]
-    assert message["To"] == "alice@example.com" and message["From"] == "noreply@example.com"
-    assert "246810" in message.get_content()
+    assert message["To"] == "alice@example.com"
+    assert message["From"] == "FinShot <noreply@example.com>"
+    plain = message.get_body(("plain",))
+    assert plain is not None and "246810" in plain.get_content()
 
 
 def test_smtp_failures_never_leak_server_text_or_the_code() -> None:

@@ -12,7 +12,13 @@ import { brokerCallbackPath, completeBrokerAuthorization, parseBrokerCallback, t
 import { stagingError } from "@/lib/api/staging-client";
 import { AuthError } from "@/lib/auth/browser-client";
 
-export function BrokerCallbackPage() {
+function captureCallback() {
+  const payload = parseBrokerCallback(new URLSearchParams(window.location.search));
+  window.history.replaceState(window.history.state, "", brokerCallbackPath);
+  return payload ?? null;
+}
+
+export function BrokerCallbackPage({ isKite }: { isKite: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [terminal, setTerminal] = useState(false);
@@ -23,6 +29,9 @@ export function BrokerCallbackPage() {
   const notify = useNotification();
   useEffect(() => () => controller.current?.abort(), []);
   useEffect(() => {
+    if (isKite && pendingCallback.current === undefined) pendingCallback.current = captureCallback();
+  }, [isKite]);
+  useEffect(() => {
     if (!retryUntil) return;
     const timer = setTimeout(() => setRetryUntil(0), Math.max(0, retryUntil - Date.now()));
     return () => clearTimeout(timer);
@@ -30,14 +39,11 @@ export function BrokerCallbackPage() {
 
   async function complete() {
     if (controller.current || terminal || retryUntil) return;
-    if (pendingCallback.current === undefined) {
-      pendingCallback.current = parseBrokerCallback(new URLSearchParams(window.location.search)) ?? null;
-      window.history.replaceState(window.history.state, "", brokerCallbackPath);
-    }
+    if (pendingCallback.current === undefined) pendingCallback.current = captureCallback();
     const payload = pendingCallback.current;
     if (!payload) {
       setTerminal(true);
-      setError("The demo authorization was incomplete. Return to Brokers and start again.");
+      setError("The broker authorization was incomplete. Return to Brokers and start again.");
       return;
     }
     const request = new AbortController();
@@ -45,11 +51,11 @@ export function BrokerCallbackPage() {
     setBusy(true);
     setError("");
     try {
-      await completeBrokerAuthorization(payload, request.signal);
+      const snapshot = await completeBrokerAuthorization(payload, request.signal);
       if (!request.signal.aborted) {
         pendingCallback.current = null;
         setTerminal(true);
-        notify("Demo broker authorization completed.");
+        notify(snapshot.environment === "LIVE_READONLY" ? "Read-only broker authorization completed." : "Demo broker authorization completed.");
         router.replace("/brokers");
       }
     } catch (error) {
@@ -67,13 +73,16 @@ export function BrokerCallbackPage() {
       if (!request.signal.aborted) setBusy(false);
     }
   }
+  const authorization = isKite ? "Zerodha authorization" : "demo authorization";
   return <div className="space-y-4">
-    <PageHeading title="Complete broker authorization" description="Confirm read-only access for this demo broker connection." actions={<Status tone="accent">Demo only</Status>} />
+    <PageHeading title="Complete broker authorization"
+      description={isKite ? "Confirm read-only access to your Zerodha account." : "Confirm read-only access for this demo broker connection."}
+      actions={<Status tone="accent">{isKite ? "Zerodha, read-only" : "Demo only"}</Status>} />
     <Card className="space-y-4 p-4 sm:p-5">
       {error && <p role="alert" className="text-sm text-negative">{error}</p>}
       <div className="flex flex-wrap gap-2">
         <Button type="button" disabled={busy || terminal || !!retryUntil} onClick={() => void complete()}>
-          {busy ? "Confirming…" : error && !terminal ? "Retry demo authorization" : "Complete demo authorization"}
+          {busy ? "Confirming…" : `${error && !terminal ? "Retry" : "Complete"} ${authorization}`}
         </Button>
         <Button asChild variant="outline"><Link href="/brokers">Return to Brokers</Link></Button>
       </div>

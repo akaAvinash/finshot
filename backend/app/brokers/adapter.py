@@ -178,6 +178,8 @@ class DemoBrokerAdapter:
         capabilities: Sequence[Capability],
         now: datetime,
     ) -> PortfolioData:
+        if provider not in PROVIDERS:
+            raise BrokerCapabilityUnsupportedError("unknown provider")
         # Empty on purpose: no invented positions.
         return PortfolioData(
             account_ref=account_ref,

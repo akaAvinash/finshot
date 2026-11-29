@@ -63,7 +63,7 @@ def adapter() -> SwitchableAdapter:
 
 
 def test_existing_demo_row_is_kept_hidden_and_not_counted(
-    user: Browser,
+    user: Browser,  # noqa: F811
     adapter: SwitchableAdapter,
     contract: Any,  # noqa: F811
 ) -> None:

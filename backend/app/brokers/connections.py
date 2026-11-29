@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 import structlog
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import ColumnElement, delete, func, not_, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.alerts import producer as alerts
@@ -148,6 +148,11 @@ class BrokerConnectionService:
         # Test seam: after the provider exchange, before the state is claimed.
         self._after_exchange: Callable[[], None] | None = None
 
+    def _live(self) -> bool:
+        return self._adapter is not None and any(
+            p.environment == "LIVE_READONLY" for p in self._adapter.providers()
+        )
+
     def _environment(self, provider: str) -> str:
         spec = _spec(self._require_adapter(), provider)
         return spec.environment if spec else "DEMO"
@@ -167,7 +172,7 @@ class BrokerConnectionService:
     async def portfolio(self, user_id: uuid.UUID, connection_id: uuid.UUID) -> PortfolioOut:
         self._require_adapter()
         async with self._factory() as db, db.begin():
-            row = await _owned(db, user_id, connection_id)
+            row = await _owned(db, user_id, connection_id, self._live())
         if row is None:
             raise not_found()
         stored = row.portfolio
@@ -204,7 +209,7 @@ class BrokerConnectionService:
         now = self._clock()
         async with self._factory() as db, db.begin():
             if connection_id is not None:
-                row = await _owned(db, user_id, connection_id)
+                row = await _owned(db, user_id, connection_id, self._live())
                 if row is None:
                     raise not_found()
                 provider = row.provider
@@ -220,7 +225,9 @@ class BrokerConnectionService:
                     select(func.count())
                     .select_from(BrokerConnection)
                     .where(
-                        BrokerConnection.user_id == user_id, BrokerConnection.provider == provider
+                        BrokerConnection.user_id == user_id,
+                        BrokerConnection.provider == provider,
+                        _visible(self._live()),
                     )
                 )
                 if (held or 0) >= spec.max_connections:
@@ -307,7 +314,7 @@ class BrokerConnectionService:
                 account_ref = grant.account_ref or grant.masked_account_id
                 row: BrokerConnection | None
                 if bound_connection is not None:
-                    row = await _owned(db, user_id, bound_connection)
+                    row = await _owned(db, user_id, bound_connection, self._live())
                     if row is None or row.account_ref != account_ref:
                         raise conflict()
                     action = "reconnect"
@@ -317,6 +324,7 @@ class BrokerConnectionService:
                             BrokerConnection.user_id == user_id,
                             BrokerConnection.provider == provider,
                             BrokerConnection.account_ref == account_ref,
+                            _visible(self._live()),
                         )
                     )
                     action = "reconnect" if row is not None else "connect"
@@ -327,6 +335,7 @@ class BrokerConnectionService:
                             .where(
                                 BrokerConnection.user_id == user_id,
                                 BrokerConnection.provider == provider,
+                                _visible(self._live()),
                             )
                         )
                         if (held or 0) >= max_connections:
@@ -357,7 +366,7 @@ class BrokerConnectionService:
     ) -> SnapshotOut:
         adapter = self._require_adapter()
         async with self._factory() as db, db.begin():
-            first = await _owned(db, user_id, connection_id)
+            first = await _owned(db, user_id, connection_id, self._live())
             if first is None:
                 raise not_found()
             provider = first.provider
@@ -413,7 +422,7 @@ class BrokerConnectionService:
             async with db.begin():
                 await _lock(db, user_id, provider)
                 now = self._clock()
-                row = await _owned(db, user_id, connection_id)
+                row = await _owned(db, user_id, connection_id, self._live())
                 if (
                     row is None
                     or row.connected_at != connected_at
@@ -449,7 +458,7 @@ class BrokerConnectionService:
             async with db.begin():
                 await _lock(db, user_id, provider)
                 now = self._clock()
-                row = await _owned(db, user_id, connection_id)
+                row = await _owned(db, user_id, connection_id, self._live())
                 if row is None:
                     raise not_found()
                 account_ref = row.account_ref
@@ -485,19 +494,27 @@ class BrokerConnectionService:
     async def _snapshot(
         self, db: AsyncSession, adapter: BrokerAdapter, user_id: uuid.UUID, now: datetime
     ) -> SnapshotOut:
+        live = self._live()
         async with db.begin():
             await begin_consistent_read(db)
             rows = (
                 await db.scalars(
                     select(BrokerConnection)
-                    .where(BrokerConnection.user_id == user_id)
+                    .where(BrokerConnection.user_id == user_id, _visible(live))
                     .order_by(BrokerConnection.connected_at, BrokerConnection.id)
                 )
             ).all()
             events = (
                 await db.scalars(
                     select(BrokerEvent)
-                    .where(BrokerEvent.user_id == user_id)
+                    .where(
+                        BrokerEvent.user_id == user_id,
+                        BrokerEvent.connection_id.not_in(
+                            select(BrokerConnection.id).where(_demo_row())
+                        )
+                        if live
+                        else true(),
+                    )
                     .order_by(BrokerEvent.seq.desc())
                     .limit(MAX_EVENTS)
                 )
@@ -605,12 +622,29 @@ def _record(
     return event_id
 
 
+# Demo connections keep the provider's fixed display mask as their account_ref;
+# real Zerodha refs are alphanumeric user ids. In live mode a pre-existing demo
+# row stays in the database untouched but is hidden from every live view and
+# does not count against the connection limit.
+_DEMO_REF = r"^•••• [0-9]{4}$"
+
+
+def _demo_row() -> ColumnElement[bool]:
+    return BrokerConnection.account_ref.regexp_match(_DEMO_REF)
+
+
+def _visible(live: bool) -> ColumnElement[bool]:
+    return not_(_demo_row()) if live else true()
+
+
 async def _owned(
-    db: AsyncSession, user_id: uuid.UUID, connection_id: uuid.UUID
+    db: AsyncSession, user_id: uuid.UUID, connection_id: uuid.UUID, live: bool
 ) -> BrokerConnection | None:
     return await db.scalar(
         select(BrokerConnection).where(
-            BrokerConnection.user_id == user_id, BrokerConnection.id == connection_id
+            BrokerConnection.user_id == user_id,
+            BrokerConnection.id == connection_id,
+            _visible(live),
         )
     )
 

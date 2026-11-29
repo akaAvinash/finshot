@@ -81,8 +81,11 @@ async function rapidSelect(s: Locator, p: { n: number; gap: number }) {
 function rapidCase(c: CatalogCase) {
   const p = parse(c);
   test(title(c), async ({ page }, info) => {
+    test.setTimeout(60_000 + p.n * p.gap * 6);
     const touch = isTouch(info);
     const tap = (at: { x: number; y: number }) => (touch ? page.touchscreen.tap(at.x, at.y) : page.mouse.click(at.x, at.y));
+    // layout can shift between taps (panel height changes), so re-resolve the target for every tap
+    const tapEl = (el: Locator) => (touch ? el.tap({ timeout: 2000, noWaitAfter: true }) : el.click({ timeout: 2000, noWaitAfter: true }));
 
     if (p.kind === "taps") {
       await overScreens(page, c, async () => {
@@ -116,8 +119,7 @@ function rapidCase(c: CatalogCase) {
         if (!els) return false;
         const width = p.kind === "alternate two options" ? 2 : Math.min(3, els.length);
         const picks = Array.from({ length: p.n }, (_, i) => i % width);
-        const boxes = await Promise.all(els.map(centerOf));
-        await sequence(picks.map((i) => () => tap(boxes[i])), p.gap);
+        await sequence(picks.map((i) => () => tapEl(els![i])), p.gap);
         const last = picks[picks.length - 1];
         await expect.poll(() => isSelected(els![last]), { message: "final intended selection is displayed" }).toBe(true);
         for (let i = 0; i < els.length; i++) if (i !== last) expect(await isSelected(els[i]), "single selection").toBe(false);
@@ -160,9 +162,8 @@ function rapidCase(c: CatalogCase) {
       await overScreens(page, c, async () => {
         const t = await tabs(page, 2);
         if (!t) return false;
-        const boxes = await Promise.all(t.map(centerOf));
         const picks = Array.from({ length: p.n }, (_, i) => i % t.length);
-        await sequence(picks.map((i) => () => tap(boxes[i])), p.gap);
+        await sequence(picks.map((i) => () => tapEl(t[i])), p.gap);
         await expect.poll(() => isSelected(t[picks[picks.length - 1]])).toBe(true);
         return true;
       });

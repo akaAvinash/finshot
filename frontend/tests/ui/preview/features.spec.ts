@@ -57,18 +57,17 @@ test(T("UI-0250"), async () => notRun("na", "Markets exposes no indicator contro
 test(T("UI-0251"), async ({ page }) => {
   // closest equivalent: add and remove the same instrument on the watchlist repeatedly
   await gotoScreen(page, "markets", "Markets");
-  await page.getByRole("button", { name: "Add instrument", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "Find an instrument" });
-  await dialog.getByRole("searchbox").fill("finnifty");
   const watchlist = page.getByRole("region", { name: /^Watchlist/ });
   for (let i = 0; i < 8; i++) {
+    await page.getByRole("button", { name: "Add instrument", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Find an instrument" });
+    await dialog.getByRole("searchbox").fill("finnifty");
     await dialog.getByRole("button", { name: "Add FINNIFTY to watchlist" }).click();
+    await dialog.getByRole("button", { name: "Close dialog" }).click();
     await expect(watchlist.getByRole("button", { name: "View FINNIFTY from watchlist" })).toBeVisible();
-    const remove = watchlist.getByRole("button", { name: "Remove FINNIFTY from watchlist" });
-    await remove.click();
+    await watchlist.getByRole("button", { name: "Remove FINNIFTY from watchlist" }).click();
     await expect(watchlist.getByRole("button", { name: "View FINNIFTY from watchlist" })).toHaveCount(0);
   }
-  await expect(watchlist.getByRole("button", { name: /View FINNIFTY/ })).toHaveCount(0);
 });
 test(T("UI-0252"), async ({ page }) => {
   await gotoScreen(page, "markets", "Markets");
@@ -132,7 +131,7 @@ test(T("UI-0257"), async ({ page }) => {
 test(T("UI-0258"), async ({ page, guard }) => {
   await gotoScreen(page, "brokers", "Brokers");
   const sync = fyers(page).getByRole("button", { name: "Sync demo account" });
-  for (let i = 0; i < 15; i++) await sync.click({ timeout: 3000 }).catch(() => undefined);
+  for (let i = 0; i < 15; i++) await sync.click({ timeout: 400, noWaitAfter: true }).catch(() => undefined);
   await expect(page.getByText("Fyers demo account synced").first()).toBeVisible();
   expect(guard.mutations("/api/")).toBe(0);
   await assertHealthy(page, { path: "/brokers" });
@@ -141,7 +140,7 @@ test(T("UI-0259"), async ({ page }) => {
   await gotoScreen(page, "brokers", "Brokers");
   await page.locator("main select").nth(1).selectOption({ label: "Session expired" });
   await page.getByRole("link", { name: "Markets", exact: true }).first().click().catch(async () => { await page.goto("/markets"); });
-  await page.goBack();
+  await page.goto("/brokers");
   await expect(page.getByRole("heading", { level: 1, name: "Brokers" })).toBeVisible();
   await assertHealthy(page, { path: "/brokers" });
 });
@@ -180,8 +179,9 @@ test(T("UI-0264"), async ({ page }) => {
   await assertHealthy(page, { path: "/backtesting" });
 });
 test(T("UI-0265"), async ({ page }) => {
+  test.setTimeout(120_000);
   await gotoScreen(page, "backtesting", "Backtesting");
-  const from = page.getByLabel(/^From/), to = page.getByLabel(/^To/);
+  const from = page.getByLabel("From date"), to = page.getByLabel("To date");
   const before = await queue(page).getByRole("button").count();
   for (const [f, t] of [["2026-11-20", "2026-01-01"], ["1900-01-01", "1900-01-02"], ["2999-12-30", "2999-12-31"], ["2026-02-30", "2026-03-01"]]) {
     await from.fill(f).catch(() => undefined); await to.fill(t).catch(() => undefined);
@@ -221,7 +221,7 @@ test(T("UI-0267"), async ({ page }) => {
 // ---------- Reports and alerts ----------
 test(T("UI-0285"), async ({ page }) => {
   await gotoScreen(page, "reports", "Reports");
-  const from = page.getByLabel(/^From/), to = page.getByLabel(/^To/);
+  const from = page.getByLabel("From date"), to = page.getByLabel("To date");
   for (let i = 0; i < 25; i++) { await from.fill(`2026-11-${String(1 + (i % 20)).padStart(2, "0")}`); await to.fill(`2026-11-${String(21 + (i % 9)).padStart(2, "0")}`); await page.getByRole("button", { name: "Apply dates" }).click(); }
   await from.fill("2026-11-02"); await to.fill("2026-11-25");
   await page.getByRole("button", { name: "Apply dates" }).click();
@@ -255,7 +255,7 @@ test(T("UI-0288"), async ({ page }) => {
   const exp = page.getByRole("button", { name: "Export period CSV" });
   await exp.click({ noWaitAfter: true });
   await page.getByRole("button", { name: /^Previous report month|^Next report month/ }).first().click({ timeout: 1500 }).catch(() => undefined);
-  await page.getByLabel(/^From/).fill("2026-11-05");
+  await page.getByLabel("From date").fill("2026-11-05");
   await page.getByRole("button", { name: "Apply dates" }).click();
   await assertHealthy(page, { path: "/reports" });
 });

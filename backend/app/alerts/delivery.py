@@ -135,7 +135,7 @@ def build_providers(settings: Settings) -> dict[Channel, NotificationProvider]:
 
     email: NotificationProvider
     if settings.notify_email_provider == "smtp":
-        # Settings guarantee the mailbox details and STARTTLS are present.
+        # Settings guarantee the mailbox details and TLS (STARTTLS or SMTPS).
         assert settings.smtp_host and settings.smtp_from  # noqa: S101
         assert settings.smtp_username and settings.smtp_password  # noqa: S101
         email = SmtpNotificationProvider(
@@ -146,6 +146,7 @@ def build_providers(settings: Settings) -> dict[Channel, NotificationProvider]:
                 password=settings.smtp_password,
                 starttls=True,
                 timeout=settings.smtp_timeout_seconds,
+                implicit_tls=settings.smtp_ssl,
             ),
             sender=settings.smtp_from,
             timeout=settings.smtp_timeout_seconds,

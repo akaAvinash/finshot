@@ -106,6 +106,9 @@ class Settings(BaseSettings):
     smtp_password: SecretStr | None = None
     smtp_from: str | None = None
     smtp_starttls: bool = True
+    # Implicit TLS (SMTPS, usually port 465), e.g. Hostinger's
+    # smtp.hostinger.com:465. When true it replaces STARTTLS.
+    smtp_ssl: bool = False
     smtp_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
     # TOTP step-up: how long a proven code opens sensitive actions, and how
     # recent a sign-in must be to start enrolment.
@@ -388,8 +391,10 @@ class Settings(BaseSettings):
             ]
             if missing:
                 raise ValueError(f"NOTIFY_EMAIL_PROVIDER=smtp needs {', '.join(missing)}")
-            if not self.smtp_starttls:
-                raise ValueError("NOTIFY_EMAIL_PROVIDER=smtp requires SMTP_STARTTLS=true")
+            if not (self.smtp_starttls or self.smtp_ssl):
+                raise ValueError(
+                    "NOTIFY_EMAIL_PROVIDER=smtp requires SMTP_STARTTLS=true or SMTP_SSL=true"
+                )
         return self
 
     @model_validator(mode="after")
@@ -458,8 +463,8 @@ class Settings(BaseSettings):
             ]
             if missing:
                 raise ValueError(f"OTP_EMAIL_PROVIDER=smtp needs {', '.join(missing)}")
-            if not self.smtp_starttls and self.app_env.is_deployed:
-                raise ValueError("SMTP_STARTTLS must stay on outside development")
+            if not (self.smtp_starttls or self.smtp_ssl) and self.app_env.is_deployed:
+                raise ValueError("SMTP_STARTTLS or SMTP_SSL must stay on outside development")
         return self
 
     @model_validator(mode="after")

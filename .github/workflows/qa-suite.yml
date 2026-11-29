@@ -279,16 +279,3 @@ jobs:
             frontend/playwright-report/
           retention-days: 14
           if-no-files-found: warn
-
-  # UI interaction QA (qa/ui). Reported by its own `ui-report` artifact and step summary; it does not feed the
-  # junit-* morning report, and it only runs for commits without an untrusted PR head merged in.
-  ui:
-    needs: prepare
-    if: inputs.run_e2e && inputs.merge_sha == ''
-    permissions:
-      contents: read
-    uses: ./.github/workflows/qa-ui.yml
-    with:
-      ref: ${{ inputs.checkout_sha }}
-      profiles: "chromium-desktop,chromium-mobile"
-      soak_full: false

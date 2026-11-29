@@ -125,8 +125,8 @@ def with_display_name(sender: str, name: str) -> str:
     display, address = parsed[0]
     if display:
         return sender
-    local, _, domain = address.partition("@")
-    return str(Address(display_name=name, username=local, domain=domain))
+    # addr_spec keeps a quoted local part ("ops team"@x.com) exactly as written.
+    return str(Address(display_name=name, addr_spec=address))
 
 
 def _domain_of(sender: str) -> str:

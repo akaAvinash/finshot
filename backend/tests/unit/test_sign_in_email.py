@@ -100,6 +100,7 @@ def test_message_is_multipart_with_deliverability_headers() -> None:
         ("finshot@ksaklabs.com", "FinShot <finshot@ksaklabs.com>"),
         ("FinShot <finshot@ksaklabs.com>", "FinShot <finshot@ksaklabs.com>"),
         ("Ops <ops@example.com>", "Ops <ops@example.com>"),
+        ('"ops team"@example.com', 'FinShot <"ops team"@example.com>'),
     ],
 )
 def test_sender_gets_finshot_display_name_only_when_missing(sender: str, expected: str) -> None:
@@ -129,8 +130,12 @@ def test_provider_uses_settings_origin_and_ttl(make_settings: SettingsFactory) -
     assert "3 minutes" in content
 
 
-def test_smtps_is_accepted_when_deployed_but_no_tls_is_not(make_settings: SettingsFactory) -> None:
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_smtps_is_accepted_when_deployed_but_no_tls_is_not(
+    make_settings: SettingsFactory, env: str
+) -> None:
     base: dict[str, Any] = {
+        "app_env": env,
         "otp_email_provider": "smtp",
         "smtp_host": "smtp.hostinger.com",
         "smtp_from": "finshot@ksaklabs.com",
@@ -138,11 +143,13 @@ def test_smtps_is_accepted_when_deployed_but_no_tls_is_not(make_settings: Settin
         "smtp_password": "p",
         "smtp_starttls": False,
     }
-    with pytest.raises(ValidationError):
-        make_settings(app_env="production", **base)
+    assert make_settings(smtp_ssl=True, **base).smtp_ssl
+    with pytest.raises(ValidationError, match="SMTP_STARTTLS or SMTP_SSL"):
+        make_settings(smtp_ssl=False, **base)
+    alerts = {**base, "otp_email_provider": "disabled", "notify_email_provider": "smtp"}
+    assert make_settings(smtp_ssl=True, **alerts).notify_email_provider == "smtp"
     with pytest.raises(ValueError, match="SMTP_SSL"):
-        make_settings(notify_email_provider="smtp", **{**base, "otp_email_provider": "disabled"})
-    assert make_settings(notify_email_provider="smtp", smtp_ssl=True, **base).smtp_ssl
+        make_settings(smtp_ssl=False, **alerts)
 
 
 def test_implicit_tls_transport_uses_smtp_ssl_and_never_starttls(

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Plus } from "lucide-react";
 import { DashboardSkeleton, DataState } from "@/components/data-state";
 import { PageHeading } from "@/components/page-heading";
 import { Button } from "@/components/ui/button";
@@ -18,8 +19,9 @@ import { AuthError, verifyAccountStepUp } from "@/lib/auth/browser-client";
 import { formatBrokerTime } from "@/lib/brokers";
 import { BrokerPortfolioPanel } from "./broker-portfolio";
 
-type Intent = { kind: "authorize"; label: string; selection: BrokerAuthorizationStart } |
+type Intent = { kind: "add" } | { kind: "authorize"; label: string; selection: BrokerAuthorizationStart } |
   { kind: "sync" | "disconnect"; label: string; connectionId: string };
+type ProviderOption = { id: string; displayName: string; unavailableReason?: string };
 const verbs = { authorize: "Authorize", sync: "Sync", disconnect: "Disconnect" } as const;
 const events = { connect: "Connected", reconnect: "Reauthorized", sync: "Synced", disconnect: "Disconnected", expire: "Expired" } as const;
 
@@ -66,10 +68,18 @@ export function BrokerConnections({ readOnly = false }: { readOnly?: boolean }) 
   }
 
   const selected = snapshot?.connections.find(({ connectionId }) => connectionId === portfolio);
+  const providers: ProviderOption[] = snapshot?.providers.map(({ id, displayName, available, maxConnections }) => ({
+    id,
+    displayName,
+    unavailableReason: !available ? "Unavailable" :
+      snapshot.connections.filter(({ providerId }) => providerId === id).length >= maxConnections ? "Connection limit reached" : undefined,
+  })) ?? [];
   return <div className="space-y-4 sm:space-y-5">
     <PageHeading title="Brokers" description={readOnly ? "View demo connections, portfolios, and activity." : "Authorize demo accounts, sync read-only data, and review connection activity."}
-      actions={<><Status tone="accent" dot>Demo connections</Status>
-        <Button variant="outline" disabled={!!intent || (!snapshot && !error)} onClick={() => reload(true)}>Refresh brokers</Button></>} />
+      actions={<div className="flex flex-wrap items-center gap-2"><Status tone="accent" dot>Demo connections</Status>
+        <Button variant="outline" disabled={!!intent || (!snapshot && !error)} onClick={() => reload(true)}>Refresh brokers</Button>
+        {!readOnly && <Button disabled={!!intent || !!error || !providers.some((provider) => !provider.unavailableReason)}
+          onClick={(event) => open({ kind: "add" }, event.currentTarget)}><Plus aria-hidden /> Add broker</Button>}</div>} />
     {!snapshot && !error && <DashboardSkeleton label="Loading brokers" />}
     {error && <DataState error title="Brokers could not load" description={error} />}
     {snapshot && <>
@@ -87,8 +97,6 @@ export function BrokerConnections({ readOnly = false }: { readOnly?: boolean }) 
               <Status tone={provider.available ? "accent" : "neutral"}>{provider.available ? "Demo provider" : "Unavailable"}</Status>
             </div>
             <p className="text-xs text-muted-foreground">{accounts.length} / {provider.maxConnections} connections</p>
-            {!readOnly && <Button variant="outline" disabled={!!intent || !!error || !provider.available || accounts.length >= provider.maxConnections}
-              onClick={(event) => open({ kind: "authorize", label: provider.displayName, selection: { providerId: provider.id } }, event.currentTarget)}>Connect demo</Button>}
             {accounts.length > 0 && <ul className="space-y-2">
               {accounts.map((account) => <li key={account.connectionId} className="space-y-2 rounded-lg border border-border p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -125,7 +133,7 @@ export function BrokerConnections({ readOnly = false }: { readOnly?: boolean }) 
         </ul> : <p className="text-sm text-muted-foreground">No demo broker activity yet.</p>}
       </Card>
     </>}
-    {intent && <BrokerActionDialog intent={intent} onClose={() => setIntent(undefined)} onUpdated={updated}
+    {intent && <BrokerActionDialog intent={intent} providers={providers} onClose={() => setIntent(undefined)} onUpdated={updated}
       onExpired={() => reload()} onUnconfirmed={() => reload(true)} restoreFocus={() => {
         if (opener.current?.isConnected && !opener.current.disabled) opener.current.focus();
         else resultsHeading.current?.focus();
@@ -133,10 +141,12 @@ export function BrokerConnections({ readOnly = false }: { readOnly?: boolean }) 
   </div>;
 }
 
-function BrokerActionDialog({ intent, onClose, onUpdated, onExpired, onUnconfirmed, restoreFocus }: {
-  intent: Intent; onClose: () => void; onUpdated: (value: BrokerConnectionsSnapshot, action: "sync" | "disconnect") => void;
+function BrokerActionDialog({ intent, providers, onClose, onUpdated, onExpired, onUnconfirmed, restoreFocus }: {
+  intent: Intent; providers: ProviderOption[]; onClose: () => void;
+  onUpdated: (value: BrokerConnectionsSnapshot, action: "sync" | "disconnect") => void;
   onExpired: () => void; onUnconfirmed: () => void; restoreFocus: () => void;
 }) {
+  const [providerId, setProviderId] = useState("");
   const [stepUp, setStepUp] = useState(false);
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
@@ -144,12 +154,14 @@ function BrokerActionDialog({ intent, onClose, onUpdated, onExpired, onUnconfirm
   const [unconfirmed, setUnconfirmed] = useState(false);
   const request = useRef<AbortController | null>(null);
   const codeInput = useRef<HTMLInputElement>(null);
+  const addProvider = providers.find((provider) => provider.id === providerId && !provider.unavailableReason);
+  const isAuthorization = intent.kind === "add" || intent.kind === "authorize";
   useEffect(() => { if (stepUp) codeInput.current?.focus(); }, [stepUp]);
   useEffect(() => () => request.current?.abort(), []);
 
   async function run(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (request.current || unconfirmed) return;
+    if (request.current || unconfirmed || (intent.kind === "add" && !addProvider)) return;
     if (stepUp && !/^\d{6}$/.test(code)) { setError("Enter the six-digit authenticator code."); return; }
     const controller = new AbortController();
     request.current = controller;
@@ -158,8 +170,9 @@ function BrokerActionDialog({ intent, onClose, onUpdated, onExpired, onUnconfirm
     try {
       if (stepUp) await verifyAccountStepUp(code);
       if (controller.signal.aborted) return;
-      if (intent.kind === "authorize") {
-        const next = await startBrokerAuthorization(intent.selection, controller.signal);
+      if (intent.kind === "add" || intent.kind === "authorize") {
+        const selection = intent.kind === "add" ? { providerId } : intent.selection;
+        const next = await startBrokerAuthorization(selection, controller.signal);
         if (controller.signal.aborted) return;
         const destination = demoAuthorizationPath(next.authorizeUrl, window.location.origin);
         if (destination) window.location.assign(destination);
@@ -171,8 +184,8 @@ function BrokerActionDialog({ intent, onClose, onUpdated, onExpired, onUnconfirm
     } catch (error) {
       if (controller.signal.aborted) return;
       setCode("");
-      if (error instanceof AuthError && error.code === "STEP_UP_REQUIRED" && intent.kind === "authorize") { setStepUp(true); return; }
-      if (intent.kind !== "authorize" && isUnconfirmedStagingWrite(error)) {
+      if (error instanceof AuthError && error.code === "STEP_UP_REQUIRED" && isAuthorization) { setStepUp(true); return; }
+      if (!isAuthorization && isUnconfirmedStagingWrite(error)) {
         setUnconfirmed(true);
         setError(stagingError(error, "The action could not be confirmed. Broker connections are refreshing. Close this dialog to check the account."));
         onUnconfirmed();
@@ -189,10 +202,21 @@ function BrokerActionDialog({ intent, onClose, onUpdated, onExpired, onUnconfirm
 
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
     <DialogContent onCloseAutoFocus={(event) => { event.preventDefault(); restoreFocus(); }}>
-      <DialogTitle>{verbs[intent.kind]} {intent.label}?</DialogTitle>
-      <DialogDescription>{intent.kind === "authorize" ? "Continue to the demo approval page to grant read-only access." :
+      <DialogTitle>{intent.kind === "add" ? "Add a demo broker" : `${verbs[intent.kind]} ${intent.label}?`}</DialogTitle>
+      <DialogDescription>{isAuthorization ? "Continue to the demo approval page to grant read-only access." :
         intent.kind === "disconnect" ? "Remove this demo connection. Previous activity stays in the log." : "Refresh the stored read-only portfolio."}</DialogDescription>
       <form className="mt-4 space-y-3" onSubmit={(event) => void run(event)}>
+        {intent.kind === "add" && <div className="space-y-1">
+          <Label htmlFor="broker-provider">Broker</Label>
+          <select id="broker-provider" value={providerId} disabled={busy || stepUp}
+            className="h-11 w-full rounded-lg border border-input bg-background px-3 text-base sm:text-sm"
+            onChange={(event) => setProviderId(event.target.value)}>
+            <option value="">Select a broker</option>
+            {providers.map(({ id, displayName, unavailableReason }) => <option key={id} value={id} disabled={!!unavailableReason}>
+              {unavailableReason ? `${displayName} · ${unavailableReason}` : displayName}
+            </option>)}
+          </select>
+        </div>}
         {stepUp && <div className="space-y-1">
           <Label htmlFor="broker-step-up-code">Authenticator code</Label>
           <Input id="broker-step-up-code" ref={codeInput} value={code} onChange={(event) => setCode(event.target.value)}
@@ -200,7 +224,9 @@ function BrokerActionDialog({ intent, onClose, onUpdated, onExpired, onUnconfirm
         </div>}
         {error && <p role="alert" className="text-sm text-negative">{error}</p>}
         <div className="flex flex-wrap gap-2">
-          <Button type="submit" disabled={busy || unconfirmed}>{busy ? "Working…" : stepUp ? "Verify and continue" : `${verbs[intent.kind]} demo account`}</Button>
+          <Button type="submit" disabled={busy || unconfirmed || (intent.kind === "add" && !addProvider)}>
+            {busy ? "Working…" : stepUp ? "Verify and continue" : `${intent.kind === "add" ? "Authorize" : verbs[intent.kind]} demo account`}
+          </Button>
           <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>{unconfirmed ? "Close" : "Cancel"}</Button>
         </div>
       </form>

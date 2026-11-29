@@ -19,6 +19,8 @@ describe("demo broker authorization", () => {
   it("preserves provider values and rejects duplicate callback parameters", () => {
     expect(parseBrokerCallback(new URLSearchParams(`state=${state}&code=demo%2Bvalue`)))
       .toEqual({ state, params: { code: "demo+value" } });
+    expect(parseBrokerCallback(new URLSearchParams(`state=${state}&request_token=fixture%2Bvalue&status=success`)))
+      .toEqual({ state, params: { request_token: "fixture+value", status: "success" } });
     expect(parseBrokerCallback(new URLSearchParams(`state=${state}&state=${state}`))).toBeUndefined();
     expect(parseBrokerCallback(new URLSearchParams(`state=${state}&code=a&code=b`))).toBeUndefined();
   });

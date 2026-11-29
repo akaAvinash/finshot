@@ -7,7 +7,7 @@ export function PageHeading({ title, description, actions }: { title: string; de
         <h1 className="text-3xl font-semibold tracking-[-0.055em] sm:text-[2.375rem] sm:leading-[1.12]">{title}</h1>
         <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">{description}</p>
       </div>
-      {actions && <div className="flex items-center gap-2">{actions}</div>}
+      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
     </header>
   );
 }

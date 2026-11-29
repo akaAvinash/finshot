@@ -10,6 +10,7 @@ import { useNotification } from "@/components/ui/notifications";
 import { Status } from "@/components/ui/status";
 import type { Instrument, MarketTimeframe } from "@/lib/api/market-types";
 import type { MarketMode } from "@/lib/api/market-client";
+import type { MarketStreamMode } from "@/lib/api/market-stream";
 import type { MarketChartScenario } from "@/lib/api/market-mock";
 import { updateWatchlist, useWatchlist } from "@/lib/market/watchlist";
 import { InstrumentSearch } from "./instrument-search";
@@ -22,7 +23,7 @@ import { useMarketSnapshot, type ChartRequest } from "./use-market-data";
 const overviewIds = ["NSE:NIFTY50", "NSE:BANKNIFTY", "NSE:FINNIFTY", "NSE:RELIANCE"];
 const defaultRequest: ChartRequest = { instrumentId: overviewIds[0], timeframe: "15m", scenario: "ready" };
 
-export function Markets({ mode = "preview" }: { mode?: MarketMode }) {
+export function Markets({ mode = "preview", stream }: { mode?: MarketMode; stream?: MarketStreamMode }) {
   const { snapshot, retry } = useMarketSnapshot(mode);
   const [request, setRequest] = useState(defaultRequest);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -92,7 +93,7 @@ export function Markets({ mode = "preview" }: { mode?: MarketMode }) {
           {overviewItems.length > 0 && <MarketOverviewCards items={overviewItems} activeId={activeId} onSelect={selectInstrument} />}
           <div className="grid items-start gap-4 min-[1160px]:grid-cols-[minmax(0,2.05fr)_minmax(18.5rem,1fr)] sm:gap-5">
             {instrument && selectedQuote ? (
-              <MarketChartPanel instrument={instrument} quote={selectedQuote} request={request} mode={mode} watched={watchlist.includes(instrument.id)}
+              <MarketChartPanel instrument={instrument} quote={selectedQuote} request={request} mode={mode} stream={stream} watched={watchlist.includes(instrument.id)}
                 onTimeframe={selectTimeframe} onToggle={toggleWatchlist} onRestore={() => selectScenario("ready")} />
             ) : (
               <DataState title="No quotes available" description={instrument ? "Select a different instrument to view its chart." : "The market snapshot has no instruments with quotes."}
@@ -101,7 +102,7 @@ export function Markets({ mode = "preview" }: { mode?: MarketMode }) {
             <MarketWatchlist instruments={instruments} quotes={quotes} activeId={activeId} ids={watchlist}
               onSelect={selectInstrument} onToggle={toggleWatchlist} onFind={openSearch} />
           </div>
-          {instrument && selectedQuote && <InstrumentDetails instrument={instrument} quote={selectedQuote} />}
+          {instrument && selectedQuote && <InstrumentDetails instrument={instrument} quote={selectedQuote} demo={snapshot.data.overview.source === "demo"} />}
           <InstrumentSearch open={searchOpen} onOpenChange={setSearchOpen} instruments={instruments} source={snapshot.data.catalogSource} watchlist={watchlist}
             onSelect={selectInstrument} onToggle={toggleWatchlist} onClose={() => searchOpener.current?.focus()} />
         </>

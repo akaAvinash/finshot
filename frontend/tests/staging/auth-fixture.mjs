@@ -21,6 +21,7 @@ let marketMode = "ready";
 let alerts = createAlertsFixture();
 let workspaceFixture;
 const returningNumber = "+919876543218";
+const ownerNumber = "+919876543227";
 const registrationNumber = "+919876543219";
 const testerNumber = "+919876543216";
 const testerInvite = "Fixture_Invite-1234567";
@@ -40,9 +41,10 @@ function newRecoveryCodes() {
 
 function resetAccounts() {
   accountRows.clear();
-  for (const number of [returningNumber, registrationNumber, testerNumber]) {
-    accountRows.set(number, { id: randomUUID(), phoneMasked: `+91******${number.slice(-4)}`, displayName: null,
-      createdAt: after(0), timezone: "Asia/Kolkata", totpEnabled: number === returningNumber, pending: false, lastCode: null,
+  for (const number of [returningNumber, ownerNumber, registrationNumber, testerNumber]) {
+    const id = number === ownerNumber ? process.env.TRADEO_MARKET_STREAM_OWNER_USER_ID ?? randomUUID() : randomUUID();
+    accountRows.set(number, { id, phoneMasked: `+91******${number.slice(-4)}`, displayName: null,
+      createdAt: after(0), timezone: "Asia/Kolkata", totpEnabled: number === returningNumber || number === ownerNumber, pending: false, lastCode: null,
       recoveryCodes: number === returningNumber ? ["ABCDE-FGHIJ", "KLMNO-PQRST"] : [] });
   }
 }
@@ -472,7 +474,7 @@ createServer(async (request, response) => {
     }
     return startSession(response, body.phone, sessionId, false);
   }
-  const valid = body.phone === returningNumber ? body.code === "728391" : ["615408", "615409"].includes(body.code);
+  const valid = body.phone === returningNumber || body.phone === ownerNumber ? body.code === "728391" : ["615408", "615409"].includes(body.code);
   if (!csrfToken.startsWith("pre.") || !account?.totpEnabled || !valid || body.code === account.lastCode) {
     return error(response, 401, "INVALID_CREDENTIALS");
   }

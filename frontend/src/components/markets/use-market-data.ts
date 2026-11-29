@@ -38,10 +38,11 @@ export function useMarketSnapshot(mode: MarketMode) {
   return { snapshot, retry };
 }
 
-export function useMarketCandles(request: ChartRequest, mode: MarketMode, instrumentId: string): Result<MarketCandles> {
+export function useMarketCandles(request: ChartRequest, mode: MarketMode, instrumentId: string, enabled = true): Result<MarketCandles> {
   const [settled, setSettled] = useState<{ request: ChartRequest; instrumentId: string; result: Result<MarketCandles> }>();
 
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     const client = marketDataClient(mode, request.scenario);
 
@@ -54,7 +55,7 @@ export function useMarketCandles(request: ChartRequest, mode: MarketMode, instru
       });
 
     return () => controller.abort();
-  }, [instrumentId, mode, request]);
+  }, [enabled, instrumentId, mode, request]);
 
   return settled?.request === request && settled.instrumentId === instrumentId ? settled.result : { status: "loading" };
 }

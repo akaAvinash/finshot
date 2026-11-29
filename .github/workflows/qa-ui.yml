@@ -7,6 +7,10 @@
 name: qa-ui
 
 on:
+  push:
+    # temporary: lets the QA branch run this workflow before it exists on main (remove when merged)
+    branches: [claude/project-thread-5tezp2]
+    paths: [".github/workflows/qa-ui.yml", "frontend/tests/ui/**", "frontend/playwright.ui*.ts", "qa/ui/**"]
   schedule:
     - cron: "30 19 * * *" # one hour after qa-nightly (18:30 UTC); active once this file is on the default branch
   workflow_dispatch:

@@ -73,7 +73,15 @@ jobs:
           UI_JSON: ../out/ui/preview-${{ matrix.profile }}.json
           UI_JUNIT: ../out/ui/preview-${{ matrix.profile }}.xml
           UI_WORKERS: "2"
-        run: npx playwright test -c playwright.ui.config.ts --trace retain-on-failure
+        run: |
+          mkdir -p ../out/ui
+          set +e
+          npx playwright test -c playwright.ui.config.ts --trace retain-on-failure 2>&1 | tee ../out/ui/run-${{ matrix.profile }}.log
+          rc=${PIPESTATUS[0]}
+          # failures are product/test findings reported by the report job; surface the tail as a public annotation
+          tail -c 1200 ../out/ui/run-${{ matrix.profile }}.log | tr '
+' ' ' | sed 's/^/::warning::tail: /'
+          exit $rc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -109,7 +117,14 @@ jobs:
           UI_PROFILES: ${{ matrix.profile }}
           UI_JSON: ../out/ui/staging-${{ matrix.profile }}.json
           UI_JUNIT: ../out/ui/staging-${{ matrix.profile }}.xml
-        run: npx playwright test -c playwright.ui-staging.config.ts --trace retain-on-failure
+        run: |
+          mkdir -p ../out/ui
+          set +e
+          npx playwright test -c playwright.ui-staging.config.ts --trace retain-on-failure 2>&1 | tee ../out/ui/run-staging-${{ matrix.profile }}.log
+          rc=${PIPESTATUS[0]}
+          tail -c 1200 ../out/ui/run-staging-${{ matrix.profile }}.log | tr '
+' ' ' | sed 's/^/::warning::tail: /'
+          exit $rc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

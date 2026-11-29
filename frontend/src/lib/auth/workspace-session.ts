@@ -11,7 +11,7 @@ type WorkspaceSession =
   | { mode: "preview"; signedIn: boolean }
   | { mode: "unavailable"; signedIn: false }
   | { mode: "staging"; signedIn: false }
-  | { mode: "staging"; signedIn: true; totpEnabled: boolean; tester: boolean };
+  | { mode: "staging"; signedIn: true; userId: string; totpEnabled: boolean; tester: boolean };
 
 export const getWorkspaceSession = cache(async (): Promise<WorkspaceSession> => {
   const cookieStore = await cookies();
@@ -29,9 +29,9 @@ export const getWorkspaceSession = cache(async (): Promise<WorkspaceSession> => 
       const payload = await response.json();
       if (typeof payload?.user?.id === "string" && typeof payload.user.totpEnabled === "boolean" && typeof payload?.session?.expiresAt === "string") {
         const access = payload.session.access;
-        if (access === undefined) return { mode: config.mode, signedIn: true, totpEnabled: payload.user.totpEnabled, tester: false };
+        if (access === undefined) return { mode: config.mode, signedIn: true, userId: payload.user.id, totpEnabled: payload.user.totpEnabled, tester: false };
         if (access === "tester" && config.testerSignInEnabled && !payload.user.totpEnabled && payload.session.stepUpUntil === null) {
-          return { mode: config.mode, signedIn: true, totpEnabled: false, tester: true };
+          return { mode: config.mode, signedIn: true, userId: payload.user.id, totpEnabled: false, tester: true };
         }
       }
     } else {

@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 import structlog
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.alerts import producer as alerts
@@ -148,6 +148,15 @@ class BrokerConnectionService:
         # Test seam: after the provider exchange, before the state is claimed.
         self._after_exchange: Callable[[], None] | None = None
 
+    def _live(self) -> bool:
+        return self._adapter is not None and any(
+            p.environment == "LIVE_READONLY" for p in self._adapter.providers()
+        )
+
+    def _environment(self, provider: str) -> str:
+        spec = _spec(self._require_adapter(), provider)
+        return spec.environment if spec else "DEMO"
+
     def _require_adapter(self) -> BrokerAdapter:
         if self._adapter is None:
             raise unavailable()
@@ -163,7 +172,7 @@ class BrokerConnectionService:
     async def portfolio(self, user_id: uuid.UUID, connection_id: uuid.UUID) -> PortfolioOut:
         self._require_adapter()
         async with self._factory() as db, db.begin():
-            row = await _owned(db, user_id, connection_id)
+            row = await _owned(db, user_id, connection_id, self._live())
         if row is None:
             raise not_found()
         stored = row.portfolio
@@ -176,7 +185,15 @@ class BrokerConnectionService:
                 sections[name] = None if name == "funds" else []
             else:
                 sections[name] = stored.get(name)
-        return PortfolioOut(connection_id=row.id, as_of=row.last_synced_at, **sections)
+        spec = _spec(self._require_adapter(), row.provider)
+        live = spec is not None and spec.environment == "LIVE_READONLY"
+        return PortfolioOut(
+            source="broker" if live else "demo",
+            environment="LIVE_READONLY" if live else "DEMO",
+            connection_id=row.id,
+            as_of=row.last_synced_at,
+            **sections,
+        )
 
     # --- step 1 ----------------------------------------------------------------
 
@@ -192,23 +209,25 @@ class BrokerConnectionService:
         now = self._clock()
         async with self._factory() as db, db.begin():
             if connection_id is not None:
-                row = await _owned(db, user_id, connection_id)
+                row = await _owned(db, user_id, connection_id, self._live())
                 if row is None:
                     raise not_found()
                 provider = row.provider
                 spec = _spec(adapter, provider)
-                if spec is None or not spec.available:
+                if spec is None or not spec.usable_by(user_id):
                     raise _provider_unavailable()
             else:
                 spec = _spec(adapter, provider_id or "")
-                if spec is None or not spec.available:
+                if spec is None or not spec.usable_by(user_id):
                     raise _provider_unavailable()
                 provider = spec.id
                 held = await db.scalar(
                     select(func.count())
                     .select_from(BrokerConnection)
                     .where(
-                        BrokerConnection.user_id == user_id, BrokerConnection.provider == provider
+                        BrokerConnection.user_id == user_id,
+                        BrokerConnection.provider == provider,
+                        _visible(self._live()),
                     )
                 )
                 if (held or 0) >= spec.max_connections:
@@ -261,6 +280,9 @@ class BrokerConnectionService:
             if pending is None:
                 raise authorization_invalid()
             provider, bound_connection = pending.provider, pending.connection_id
+        spec_now = _spec(adapter, provider)
+        if spec_now is None or not spec_now.usable_by(user_id):
+            raise _provider_unavailable()
         try:
             async with asyncio.timeout(self._timeout):
                 grant = await adapter.exchange(provider, params, now)
@@ -292,7 +314,7 @@ class BrokerConnectionService:
                 account_ref = grant.account_ref or grant.masked_account_id
                 row: BrokerConnection | None
                 if bound_connection is not None:
-                    row = await _owned(db, user_id, bound_connection)
+                    row = await _owned(db, user_id, bound_connection, self._live())
                     if row is None or row.account_ref != account_ref:
                         raise conflict()
                     action = "reconnect"
@@ -302,6 +324,7 @@ class BrokerConnectionService:
                             BrokerConnection.user_id == user_id,
                             BrokerConnection.provider == provider,
                             BrokerConnection.account_ref == account_ref,
+                            _visible(self._live()),
                         )
                     )
                     action = "reconnect" if row is not None else "connect"
@@ -312,11 +335,17 @@ class BrokerConnectionService:
                             .where(
                                 BrokerConnection.user_id == user_id,
                                 BrokerConnection.provider == provider,
+                                _visible(self._live()),
                             )
                         )
                         if (held or 0) >= max_connections:
                             raise _limit()
-                        row = BrokerConnection(id=uuid.uuid4(), user_id=user_id, provider=provider)
+                        row = BrokerConnection(
+                            id=uuid.uuid4(),
+                            user_id=user_id,
+                            provider=provider,
+                            environment=_mode(self._live()),
+                        )
                         db.add(row)
                 row.account_ref = account_ref
                 row.masked_account_id = grant.masked_account_id
@@ -328,7 +357,18 @@ class BrokerConnectionService:
                 row.portfolio = None
                 await db.flush()
                 connection_id = row.id
-                _record(db, user_id, connection_id, provider, action, now)
+                # Publish any credential only now that the account, state and
+                # limit are accepted; a failure rolls the connection back.
+                try:
+                    await adapter.publish(provider, grant)
+                except Exception as exc:
+                    logger.warning(
+                        "broker_publish_failed", provider=provider, error=type(exc).__name__
+                    )
+                    raise unavailable() from None
+                _record(
+                    db, user_id, connection_id, provider, action, now, self._environment(provider)
+                )
         async with self._factory() as fresh:
             snapshot = await self._snapshot(fresh, adapter, user_id, self._clock())
         return AuthorizationResultOut(connection_id=connection_id, snapshot=snapshot)
@@ -340,7 +380,7 @@ class BrokerConnectionService:
     ) -> SnapshotOut:
         adapter = self._require_adapter()
         async with self._factory() as db, db.begin():
-            first = await _owned(db, user_id, connection_id)
+            first = await _owned(db, user_id, connection_id, self._live())
             if first is None:
                 raise not_found()
             provider = first.provider
@@ -396,7 +436,7 @@ class BrokerConnectionService:
             async with db.begin():
                 await _lock(db, user_id, provider)
                 now = self._clock()
-                row = await _owned(db, user_id, connection_id)
+                row = await _owned(db, user_id, connection_id, self._live())
                 if (
                     row is None
                     or row.connected_at != connected_at
@@ -407,13 +447,15 @@ class BrokerConnectionService:
                 if invalidated:
                     # Keep the status change: commit it, then answer 409.
                     row.status_reason = "AUTH_INVALIDATED"
-                    _record(db, user_id, row.id, provider, "expire", now)
+                    _record(
+                        db, user_id, row.id, provider, "expire", now, self._environment(provider)
+                    )
                     await alerts.record(
                         db,
                         user_id=user_id,
                         kind="BROKER_CONNECTION_EXPIRED",
                         dedupe_key=f"broker-invalidated:{row.id}:{now.isoformat()}",
-                        message=f"The demo {provider} sign-in was ended by the broker. "
+                        message=f"The {provider} sign-in was ended by the broker. "
                         "Reconnect it to sync again.",
                         at=now,
                         link=("broker-connection", str(row.id)),
@@ -421,7 +463,7 @@ class BrokerConnectionService:
                 elif data is not None:
                     row.portfolio = _stored(data, scopes)
                     row.last_synced_at = now
-                    _record(db, user_id, row.id, provider, "sync", now)
+                    _record(db, user_id, row.id, provider, "sync", now, self._environment(provider))
         if invalidated:
             raise _auth_expired()
 
@@ -430,17 +472,19 @@ class BrokerConnectionService:
             async with db.begin():
                 await _lock(db, user_id, provider)
                 now = self._clock()
-                row = await _owned(db, user_id, connection_id)
+                row = await _owned(db, user_id, connection_id, self._live())
                 if row is None:
                     raise not_found()
                 account_ref = row.account_ref
-                event_id = _record(db, user_id, row.id, provider, "disconnect", now)
+                event_id = _record(
+                    db, user_id, row.id, provider, "disconnect", now, self._environment(provider)
+                )
                 await alerts.record(
                     db,
                     user_id=user_id,
                     kind="BROKER_DISCONNECTED",
                     dedupe_key=f"broker-disconnected:{event_id}",
-                    message=f"The demo {provider} connection was disconnected.",
+                    message=f"The {provider} connection was disconnected.",
                     at=now,
                     link=("broker-connection", str(row.id)),
                 )
@@ -464,19 +508,23 @@ class BrokerConnectionService:
     async def _snapshot(
         self, db: AsyncSession, adapter: BrokerAdapter, user_id: uuid.UUID, now: datetime
     ) -> SnapshotOut:
+        live = self._live()
         async with db.begin():
             await begin_consistent_read(db)
             rows = (
                 await db.scalars(
                     select(BrokerConnection)
-                    .where(BrokerConnection.user_id == user_id)
+                    .where(BrokerConnection.user_id == user_id, _visible(live))
                     .order_by(BrokerConnection.connected_at, BrokerConnection.id)
                 )
             ).all()
             events = (
                 await db.scalars(
                     select(BrokerEvent)
-                    .where(BrokerEvent.user_id == user_id)
+                    .where(
+                        BrokerEvent.user_id == user_id,
+                        BrokerEvent.environment == _mode(live),
+                    )
                     .order_by(BrokerEvent.seq.desc())
                     .limit(MAX_EVENTS)
                 )
@@ -497,7 +545,10 @@ class BrokerConnectionService:
                     last_synced_at=row.last_synced_at,
                 )
             )
+        live = any(p.environment == "LIVE_READONLY" for p in adapter.providers())
         return SnapshotOut(
+            source="broker" if live else "demo",
+            environment="LIVE_READONLY" if live else "DEMO",
             as_of=now,
             providers=[
                 ProviderOut(
@@ -505,7 +556,8 @@ class BrokerConnectionService:
                     display_name=p.display_name,
                     capabilities=list(p.capabilities),
                     max_connections=p.max_connections,
-                    available=p.available,
+                    available=p.usable_by(user_id),
+                    environment=p.environment,
                 )
                 for p in adapter.providers()
             ],
@@ -553,6 +605,7 @@ def _record(
     provider: str,
     action: str,
     now: datetime,
+    environment: str = "DEMO",
 ) -> uuid.UUID:
     event_id = uuid.uuid4()
     db.add(
@@ -562,6 +615,7 @@ def _record(
             connection_id=connection_id,
             provider=provider,
             action=action,
+            environment=environment,
             at=now,
         )
     )
@@ -572,19 +626,31 @@ def _record(
                 actor=f"user:{user_id}",
                 action=f"broker.{action}",
                 resource=f"broker:{provider}",
-                metadata_redacted={"environment": "DEMO", "connectionId": str(connection_id)},
+                metadata_redacted={"environment": environment, "connectionId": str(connection_id)},
                 created_at=now,
             )
         )
     return event_id
 
 
+def _mode(live: bool) -> str:
+    return "LIVE_READONLY" if live else "DEMO"
+
+
+def _visible(live: bool) -> ColumnElement[bool]:
+    """Only the connections of the mode the server runs in: live rows are
+    hidden in demo mode and demo rows in live mode. Nothing is deleted."""
+    return BrokerConnection.environment == _mode(live)
+
+
 async def _owned(
-    db: AsyncSession, user_id: uuid.UUID, connection_id: uuid.UUID
+    db: AsyncSession, user_id: uuid.UUID, connection_id: uuid.UUID, live: bool
 ) -> BrokerConnection | None:
     return await db.scalar(
         select(BrokerConnection).where(
-            BrokerConnection.user_id == user_id, BrokerConnection.id == connection_id
+            BrokerConnection.user_id == user_id,
+            BrokerConnection.id == connection_id,
+            _visible(live),
         )
     )
 

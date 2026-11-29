@@ -29,6 +29,7 @@ admin API):
     python -m app.auth.admin invite list                   # masked output
     python -m app.auth.admin totp-reset +91XXXXXXXXXX      # lost authenticator
     python -m app.auth.admin staging-otp +91XXXXXXXXXX     # staging provider only
+    python -m app.auth.admin email-test you@example.com    # sends one sample code email via SMTP_*
 
 Migration `0010` invites every phone that already has a user, so existing
 accounts keep working.
@@ -79,7 +80,7 @@ unsupported becomes `disabled`: every request returns 503
 | `console` | development | Prints to an interactive terminal only, never to logs |
 | `mock` | development, test | Fixed code; not a second factor |
 | `staging` | staging | Allowlisted synthetic numbers; code in a 0600 file on the server |
-| `smtp` (email) | any; STARTTLS required when deployed | Sends via `SMTP_*` |
+| `smtp` (email) | any; STARTTLS or SMTPS required when deployed | Sends via `SMTP_*` |
 
 Settings validation refuses `mock`/`staging` in production and refuses `smtp`
 without host, from, username and password.
@@ -143,7 +144,17 @@ digest verification stays authoritative; MSG91's verify call is optional.
 
 Set `OTP_EMAIL_PROVIDER=smtp`, `SMTP_HOST`, `SMTP_PORT` (587), `SMTP_USERNAME`,
 `SMTP_PASSWORD`, `SMTP_FROM`. Put the password in the server's `.env`, never in
-Git. Email codes need the user's email on the invite (`--email`) and
+Git. For implicit TLS on port 465 set `SMTP_SSL=true` instead.
+
+Hostinger mailbox (FinShot): `SMTP_HOST=smtp.hostinger.com`, `SMTP_PORT=465`,
+`SMTP_SSL=true` (or port 587 with `SMTP_STARTTLS=true`, `SMTP_SSL=false`),
+`SMTP_USERNAME=finshot@ksaklabs.com` (the full address), `SMTP_FROM=finshot@ksaklabs.com`
+(a bare address is sent as `FinShot <finshot@ksaklabs.com>`). The domain needs
+Hostinger's MX, SPF, DKIM and DMARC records in the authoritative DNS zone.
+
+The code email is branded FinShot (`app/auth/email_templates.py`): plain text
+plus table-based HTML with a dark-mode variant, the expiry taken from
+`OTP_TTL_SECONDS`, and the logo loaded from `PUBLIC_ORIGIN/brand/finshot-gold-fin.png`. Email codes need the user's email on the invite (`--email`) and
 `"channel": "email"` in the request. Failures return 503; server error text is
 never returned or logged.
 

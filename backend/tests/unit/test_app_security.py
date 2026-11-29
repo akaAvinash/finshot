@@ -271,6 +271,8 @@ def test_broker_adapter_protocol_is_read_only() -> None:
             "exchange",
             "fetch_portfolio",
             "revoke",
+            # Stores an accepted login credential on the server; no broker call.
+            "publish",
             "authorize",
             "fetch_account",
         }, cls

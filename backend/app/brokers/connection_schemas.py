@@ -29,7 +29,7 @@ class _Strict(_Wire):
 class ProviderOut(_Wire):
     id: str
     display_name: str
-    environment: Literal["DEMO"] = "DEMO"
+    environment: Literal["DEMO", "LIVE_READONLY"] = "DEMO"
     capabilities: list[Capability]
     max_connections: int
     available: bool
@@ -56,8 +56,8 @@ class EventOut(_Wire):
 
 
 class SnapshotOut(_Wire):
-    source: Literal["demo"] = "demo"
-    environment: Literal["DEMO"] = "DEMO"
+    source: Literal["demo", "broker"] = "demo"
+    environment: Literal["DEMO", "LIVE_READONLY"] = "DEMO"
     as_of: datetime
     providers: list[ProviderOut]
     connections: list[ConnectionOut]
@@ -106,8 +106,8 @@ class ConnectionActionIn(_Strict):
 
 
 class PortfolioOut(_Wire):
-    source: Literal["demo"] = "demo"
-    environment: Literal["DEMO"] = "DEMO"
+    source: Literal["demo", "broker"] = "demo"
+    environment: Literal["DEMO", "LIVE_READONLY"] = "DEMO"
     connection_id: uuid.UUID
     as_of: datetime | None
     holdings: list[dict[str, Any]] | None

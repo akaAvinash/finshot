@@ -417,10 +417,10 @@ def test_deleting_a_user_removes_their_broker_rows(browser: Browser) -> None:
     assert db_rows(_db(), "SELECT 1 FROM broker_events") == []
 
 
-def test_database_rejects_non_demo_connections(browser: Browser) -> None:
+def test_database_rejects_unknown_environments(browser: Browser) -> None:
     browser.login_ready()
     act(browser, "zerodha", "connect")
-    with pytest.raises(Exception, match="environment_demo"):
+    with pytest.raises(Exception, match="environment_valid"):
         db_rows(_db(), "UPDATE broker_connections SET environment = 'LIVE'")
 
 
@@ -441,10 +441,11 @@ def test_check_constraints_keep_their_intended_names() -> None:
     assert {r["conname"] for r in rows} == {
         "ck_broker_connections_provider_format",
         "ck_broker_connections_status_reason_valid",
-        "ck_broker_connections_environment_demo",
+        "ck_broker_connections_environment_valid",
         "ck_broker_connections_expiry_after_connect",
         "ck_broker_events_provider_format",
         "ck_broker_events_action_valid",
+        "ck_broker_events_environment_valid",
     }
 
 

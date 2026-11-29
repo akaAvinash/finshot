@@ -11,6 +11,7 @@ deprecated `/brokers/preview` endpoints."""
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -67,6 +68,15 @@ class ProviderSpec:
     capabilities: tuple[Capability, ...]
     max_connections: int = 1
     available: bool = True
+    # DEMO adapters make no network calls. LIVE_READONLY reads a real account.
+    environment: Literal["DEMO", "LIVE_READONLY"] = "DEMO"
+    # None: any signed-in user. A set: only these users may see it as available.
+    allowed_user_ids: frozenset[uuid.UUID] | None = None
+
+    def usable_by(self, user_id: uuid.UUID) -> bool:
+        return self.available and (
+            self.allowed_user_ids is None or user_id in self.allowed_user_ids
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +91,9 @@ class AccountGrant:
     scopes: tuple[Capability, ...]
     expires_at: datetime
     account_ref: str = ""
+    # A server-side credential to store once the service accepts the grant.
+    # Never logged, compared or sent to a client.
+    credential: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +143,10 @@ class BrokerAdapter(Protocol):
 
     async def revoke(self, provider: str, account_ref: str) -> None: ...
 
+    async def publish(self, provider: str, grant: AccountGrant) -> None:
+        """Store the grant's credential after the service accepted it."""
+        ...
+
     async def authorize(self, provider: BrokerId, now: datetime) -> AccountGrant: ...
 
     async def fetch_account(self, provider: BrokerId, masked_account_id: str) -> AccountData: ...
@@ -178,6 +195,8 @@ class DemoBrokerAdapter:
         capabilities: Sequence[Capability],
         now: datetime,
     ) -> PortfolioData:
+        if provider not in PROVIDERS:
+            raise BrokerCapabilityUnsupportedError("unknown provider")
         # Empty on purpose: no invented positions.
         return PortfolioData(
             account_ref=account_ref,
@@ -188,6 +207,9 @@ class DemoBrokerAdapter:
         )
 
     async def revoke(self, provider: str, account_ref: str) -> None:
+        return None
+
+    async def publish(self, provider: str, grant: AccountGrant) -> None:
         return None
 
     async def authorize(self, provider: BrokerId, now: datetime) -> AccountGrant:

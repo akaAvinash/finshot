@@ -78,7 +78,7 @@ export function MarketOverviewCards({ items, activeId, onSelect }: {
   );
 }
 
-export function InstrumentDetails({ instrument, quote }: { instrument: Instrument; quote: InstrumentQuote }) {
+export function InstrumentDetails({ instrument, quote, demo }: { instrument: Instrument; quote: InstrumentQuote; demo?: boolean }) {
   const metrics = [
     { label: "Previous close", value: formatInr(quote.previousClose) },
     { label: "Open", value: formatInr(quote.open) },
@@ -95,7 +95,7 @@ export function InstrumentDetails({ instrument, quote }: { instrument: Instrumen
           <h2 id="instrument-details-heading" className="flex items-center gap-2 text-base font-semibold tracking-tight">
             <Info aria-hidden className="size-4 text-accent-foreground" /> Instrument details
           </h2>
-          <p className="mt-1 text-xs text-muted-foreground">{instrument.name} · {instrument.exchange} · {instrument.currency}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{instrument.name} · {instrument.exchange} · {instrument.currency}{demo && " · Demo snapshot"}</p>
         </div>
         <Status>{instrument.kind === "index" ? "Index" : "Equity"}</Status>
       </header>

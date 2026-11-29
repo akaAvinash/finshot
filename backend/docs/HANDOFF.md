@@ -126,8 +126,8 @@ Pinned-revision handoff, health checks, migrations, rollback and the Dashboard A
 
 - `NOTIFY_EMAIL_PROVIDER=smtp` sends alert email through `SMTP_HOST`, `SMTP_PORT`,
   `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM` (server env only, never logged or
-  committed). STARTTLS is required: settings refuse `smtp` without all five values
-  or with `SMTP_STARTTLS=false`. SMS and push stay disabled or simulated.
+  committed). TLS is required: settings refuse `smtp` without all five values
+  or with both `SMTP_STARTTLS=false` and `SMTP_SSL=false` (`SMTP_SSL=true` = port 465). SMS and push stay disabled or simulated.
 - Hard caps, counted per send attempt (retries included) by each attempt's own
   timestamp in `email_send_attempts`, under a mailbox-wide advisory lock: `NOTIFY_EMAIL_DAILY_CAP`
   (50 per UTC day across all users) and `NOTIFY_EMAIL_PER_USER_PER_HOUR` (5). A

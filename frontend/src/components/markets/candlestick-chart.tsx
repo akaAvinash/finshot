@@ -24,16 +24,15 @@ export function CandlestickChart({ candles, timeframe, source = "demo" }: {
   candles: MarketCandle[]; timeframe: MarketTimeframe; source?: MarketSource;
 }) {
   const host = useRef<HTMLDivElement>(null);
-  const [hovered, setHovered] = useState<MarketCandle>();
+  const updateData = useRef<(candles: MarketCandle[]) => void>(undefined);
+  const [hoveredTime, setHoveredTime] = useState<number>();
+  const hovered = hoveredTime === undefined ? undefined : candles.find(({ time }) => Date.parse(time) === hoveredTime);
   const shown = hovered ?? candles.at(-1);
+  const hasVolume = candles.some(({ volume }) => volume !== null);
 
   useEffect(() => {
     const container = host.current;
-    if (!container || !candles.length) return;
-
-    const points = candles.map(({ time, ...bar }) => ({ ...bar, time: (Date.parse(time) / 1000) as UTCTimestamp }));
-    const barByTime = new Map(points.map(({ time }, index) => [time, candles[index]]));
-    const hasVolume = points.some(({ volume }) => volume !== null);
+    if (!container) return;
 
     const chart = createChart(container, {
       autoSize: true,
@@ -65,8 +64,6 @@ export function CandlestickChart({ candles, timeframe, source = "demo" }: {
       priceLineVisible: false,
       priceFormat: { type: "custom", formatter: (value: number) => `₹${formatPrice(value)}` },
     });
-    priceSeries.setData(points.map(({ time, open, high, low, close }) => ({ time, open, high, low, close })));
-
     const volumeSeries = hasVolume ? chart.addSeries(HistogramSeries, {
       priceFormat: { type: "volume" },
       priceScaleId: "volume",
@@ -75,11 +72,39 @@ export function CandlestickChart({ candles, timeframe, source = "demo" }: {
     }) : undefined;
     volumeSeries?.priceScale().applyOptions({ scaleMargins: { top: 0.79, bottom: 0 }, visible: false });
 
+    let previous: MarketCandle[] = [];
+    let positive = "";
+    let negative = "";
+    const chartTime = (time: string) => (Date.parse(time) / 1000) as UTCTimestamp;
+    const toPrice = ({ time, open, high, low, close }: MarketCandle) => ({ time: chartTime(time), open, high, low, close });
+    const toVolume = ({ time, open, close, volume }: MarketCandle) => volume === null
+      ? { time: chartTime(time) }
+      : { time: chartTime(time), value: volume, color: `${close >= open ? positive : negative}65` };
+
+    updateData.current = (bars) => {
+      const last = previous.at(-1);
+      const tailStart = previous.length - 1;
+      if (last && bars.length >= previous.length && bars[tailStart].time === last.time &&
+        previous.every((bar, index) => index === tailStart || bar === bars[index])) {
+        for (const bar of bars.slice(last === bars[tailStart] ? tailStart + 1 : tailStart)) {
+          priceSeries.update(toPrice(bar));
+          volumeSeries?.update(toVolume(bar));
+        }
+      } else {
+        priceSeries.setData(bars.map(toPrice));
+        volumeSeries?.setData(bars.map(toVolume));
+        const barsAcross = Math.max(28, Math.floor(container.clientWidth / 8));
+        if (bars.length <= barsAcross) chart.timeScale().fitContent();
+        else chart.timeScale().setVisibleLogicalRange({ from: bars.length - barsAcross, to: bars.length + 1 });
+      }
+      previous = bars;
+    };
+
     const applyTheme = () => {
       const tokens = getComputedStyle(container);
       const color = (name: string) => tokens.getPropertyValue(name).trim();
-      const positive = color("--positive");
-      const negative = color("--negative");
+      positive = color("--positive");
+      negative = color("--negative");
       const grid = color("--border");
 
       chart.applyOptions({
@@ -88,31 +113,27 @@ export function CandlestickChart({ candles, timeframe, source = "demo" }: {
         timeScale: { borderColor: grid },
       });
       priceSeries.applyOptions({ upColor: positive, downColor: negative, wickUpColor: positive, wickDownColor: negative });
-      volumeSeries?.setData(points.flatMap(({ time, open, close, volume }) => (
-        volume === null ? [] : [{ time, value: volume, color: `${close >= open ? positive : negative}65` }]
-      )));
+      volumeSeries?.setData(previous.map(toVolume));
     };
 
     applyTheme();
     const observer = new MutationObserver(applyTheme);
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
 
-    const barsAcross = Math.max(28, Math.floor(container.clientWidth / 8));
-    if (candles.length <= barsAcross) {
-      chart.timeScale().fitContent();
-    } else {
-      chart.timeScale().setVisibleLogicalRange({ from: candles.length - barsAcross, to: candles.length + 1 });
-    }
-
     chart.subscribeCrosshairMove(({ time }) => {
-      setHovered(typeof time === "number" ? barByTime.get(time) : undefined);
+      setHoveredTime(typeof time === "number" ? time * 1000 : undefined);
     });
 
     return () => {
       observer.disconnect();
+      updateData.current = undefined;
       chart.remove();
     };
-  }, [candles, timeframe]);
+  }, [hasVolume, timeframe]);
+
+  useEffect(() => {
+    updateData.current?.(candles);
+  }, [candles, hasVolume, timeframe]);
 
   return (
     <>

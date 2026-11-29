@@ -1,13 +1,13 @@
 import { createMarketMock, type MarketChartScenario } from "./market-mock";
-import type { Instrument, InstrumentQuote, MarketCandle, MarketCandles, MarketDataClient, MarketOverview } from "./market-types";
+import type { Instrument, InstrumentQuote, MarketCandle, MarketCandles, MarketDataClient, MarketOverview, MarketTimeframe } from "./market-types";
 
 export type MarketMode = "preview" | "staging";
 
-function object(value: unknown): value is Record<string, unknown> {
+export function isMarketObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function timestamp(value: unknown): value is string {
+export function isMarketTimestamp(value: unknown): value is string {
   return typeof value === "string" && Number.isFinite(Date.parse(value));
 }
 
@@ -16,7 +16,7 @@ function instrumentId(value: unknown): value is string {
 }
 
 function instrument(value: unknown): value is Instrument {
-  return object(value) && instrumentId(value.id) && typeof value.symbol === "string" && Boolean(value.symbol)
+  return isMarketObject(value) && instrumentId(value.id) && typeof value.symbol === "string" && Boolean(value.symbol)
     && typeof value.name === "string" && value.exchange === "NSE" && value.currency === "INR"
     && (value.kind === "index" || value.kind === "equity")
     && Array.isArray(value.aliases) && value.aliases.every((alias) => typeof alias === "string");
@@ -35,25 +35,35 @@ function ohlc(low: unknown, open: unknown, close: unknown, high: unknown) {
     && low <= Math.min(open, close) && high >= Math.max(open, close);
 }
 
-function quote(value: unknown): value is InstrumentQuote {
-  return object(value) && instrumentId(value.instrumentId)
+export function isMarketQuote(value: unknown): value is InstrumentQuote {
+  return isMarketObject(value) && instrumentId(value.instrumentId)
     && ohlc(value.low, value.open, value.price, value.high)
     && price(value.previousClose) && Number.isFinite(value.change) && Number.isFinite(value.changePercent)
     && volume(value.volume) && (value.trend === "up" || value.trend === "down" || value.trend === "flat");
 }
 
-function candle(value: unknown): value is MarketCandle {
-  return object(value) && timestamp(value.time) && ohlc(value.low, value.open, value.close, value.high) && volume(value.volume);
+export function isMarketCandle(value: unknown): value is MarketCandle {
+  return isMarketObject(value) && isMarketTimestamp(value.time) && ohlc(value.low, value.open, value.close, value.high) && volume(value.volume);
+}
+
+export function parseMarketCandles(data: unknown, id: string, timeframe: MarketTimeframe): MarketCandles | undefined {
+  if (!isMarketObject(data) || data.instrumentId !== id || data.timeframe !== timeframe ||
+    (data.source !== "demo" && data.source !== "market") || !isMarketTimestamp(data.asOf) ||
+    (data.freshness !== "fresh" && data.freshness !== "stale") || !Array.isArray(data.candles) ||
+    !data.candles.every(isMarketCandle) ||
+    !data.candles.every(({ time }, index, candles) => index === 0 || Date.parse(candles[index - 1].time) < Date.parse(time))) return;
+
+  return { instrumentId: id, timeframe, source: data.source, asOf: data.asOf, freshness: data.freshness, candles: data.candles };
 }
 
 function overview(value: unknown): value is MarketOverview {
-  if (!object(value) || (value.source !== "demo" && value.source !== "market") || !timestamp(value.asOf)
-    || !Array.isArray(value.quotes) || !value.quotes.every(quote) || !object(value.session)) return false;
+  if (!isMarketObject(value) || (value.source !== "demo" && value.source !== "market") || !isMarketTimestamp(value.asOf)
+    || !Array.isArray(value.quotes) || !value.quotes.every(isMarketQuote) || !isMarketObject(value.session)) return false;
 
   const { exchange, timezone, status, opensAt, closesAt } = value.session;
   return exchange === "NSE" && timezone === "Asia/Kolkata"
     && (status === "open" || status === "closed" || status === "preopen")
-    && timestamp(opensAt) && timestamp(closesAt) && Date.parse(opensAt) < Date.parse(closesAt);
+    && isMarketTimestamp(opensAt) && isMarketTimestamp(closesAt) && Date.parse(opensAt) < Date.parse(closesAt);
 }
 
 async function read(path: string, signal: AbortSignal | undefined): Promise<unknown> {
@@ -68,7 +78,7 @@ const stagingMarketClient: MarketDataClient = {
   async getInstruments({ query, signal } = {}) {
     const search = query ? `?${new URLSearchParams({ query })}` : "";
     const data = await read(`instruments${search}`, signal);
-    if (object(data) && (data.source === "demo" || data.source === "market") && Array.isArray(data.instruments) &&
+    if (isMarketObject(data) && (data.source === "demo" || data.source === "market") && Array.isArray(data.instruments) &&
       data.instruments.every(instrument) && new Set(data.instruments.map(({ id }) => id)).size === data.instruments.length) {
       return { source: data.source, instruments: data.instruments };
     }
@@ -81,16 +91,8 @@ const stagingMarketClient: MarketDataClient = {
   },
   async getMarketCandles(id, timeframe, { signal } = {}) {
     const data = await read(`instruments/${encodeURIComponent(id)}/candles?${new URLSearchParams({ timeframe })}`, signal);
-    if (object(data) && data.instrumentId === id && data.timeframe === timeframe
-      && (data.source === "demo" || data.source === "market") && timestamp(data.asOf)
-      && (data.freshness === "fresh" || data.freshness === "stale")
-      && Array.isArray(data.candles) && data.candles.every(candle)
-      && data.candles.every(({ time }, index, candles) => index === 0 || Date.parse(candles[index - 1].time) < Date.parse(time))) {
-      const result: MarketCandles = {
-        instrumentId: id, timeframe, source: data.source, asOf: data.asOf, freshness: data.freshness, candles: data.candles,
-      };
-      return result;
-    }
+    const candles = parseMarketCandles(data, id, timeframe);
+    if (candles) return candles;
     throw new Error("The candle response was invalid.");
   },
 };

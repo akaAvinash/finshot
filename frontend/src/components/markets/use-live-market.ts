@@ -1,0 +1,153 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { checkMarketStreamSession, marketStreamUrl, parseMarketFrame, type FeedState, type MarketStreamFrame } from "@/lib/api/market-stream";
+import type { ChartRequest } from "./use-market-data";
+
+type Snapshot = Extract<MarketStreamFrame, { type: "snapshot" }>;
+type Update = Extract<MarketStreamFrame, { type: "update" }>;
+type Connection = "connecting" | "connected" | "reconnecting" | "disconnected" | "signed-out" | "forbidden";
+type LiveMarket = { connection: Connection; feed?: FeedState; snapshot?: Snapshot };
+
+const retryDelays = [1500, 3500, 7000];
+const quoteStaleAfter = 30_000;
+const streamTimeout = 45_000;
+const connecting: LiveMarket = { connection: "connecting" };
+
+function updateSnapshot(snapshot: Snapshot, update: Update): Snapshot {
+  const last = snapshot.history.candles.at(-1);
+  const candleTime = Date.parse(update.candle.time);
+  const lastTime = last ? Date.parse(last.time) : -Infinity;
+  if (Date.parse(update.asOf) < Date.parse(snapshot.asOf) || candleTime < lastTime) return snapshot;
+
+  const candles = candleTime === lastTime ? snapshot.history.candles.slice(0, -1) : snapshot.history.candles.slice();
+  candles.push(update.candle);
+  return {
+    type: "snapshot", asOf: update.asOf, quote: update.quote,
+    history: { ...snapshot.history, asOf: update.asOf, freshness: "fresh", candles },
+  };
+}
+
+export function useLiveMarket(enabled: boolean, instrumentId: string, request: ChartRequest) {
+  const [settled, setSettled] = useState<{ instrumentId: string; request: ChartRequest; revision: number; market: LiveMarket }>();
+  const [revision, setRevision] = useState(0);
+  const current = enabled && settled?.request === request && settled.instrumentId === instrumentId && settled.revision === revision;
+
+  useEffect(() => {
+    if (!enabled) return;
+    const abort = new AbortController();
+    const selection = { instrumentId, timeframe: request.timeframe };
+    let socket: WebSocket | undefined;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    let attempts = 0;
+    let receivedSnapshot = false;
+    let snapshot: Snapshot | undefined;
+    let feed: FeedState | undefined;
+    let lastFrameAt = 0;
+    let snapshotReceivedAt = 0;
+    let lastConnection: Connection = "connecting";
+
+    function publish(connection: Connection) {
+      const freshness = feed === "live" && snapshot && (snapshot.history.freshness === "stale" ||
+        Date.now() - Date.parse(snapshot.asOf) >= quoteStaleAfter) ? "stale" : feed;
+      lastConnection = connection;
+      const next = { connection, snapshot, feed: freshness };
+      setSettled((previous) => previous?.request === request && previous.instrumentId === instrumentId && previous.revision === revision &&
+        previous.market.connection === next.connection && previous.market.snapshot === next.snapshot && previous.market.feed === next.feed
+        ? previous : { instrumentId, request, revision, market: next });
+    }
+
+    function stop(connection: "signed-out" | "forbidden") {
+      snapshot = undefined;
+      feed = undefined;
+      publish(connection);
+    }
+
+    async function reconnect(code: number) {
+      if (code === 4401) return stop("signed-out");
+      if (code === 4403) return stop("forbidden");
+      if (code !== 1006 && code !== 1012 && code !== 1013) return publish("disconnected");
+
+      publish("reconnecting");
+      if (code === 1006) {
+        const session = await checkMarketStreamSession(AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]));
+        if (abort.signal.aborted) return;
+        if (session === "signed-out" || session === "forbidden") return stop(session);
+        if (session === "unknown") return publish("disconnected");
+      }
+
+      if (attempts >= retryDelays.length) return publish("disconnected");
+      retryTimer = setTimeout(connect, retryDelays[attempts++]);
+    }
+
+    function disconnect(connection: WebSocket, code: number) {
+      if (socket !== connection || abort.signal.aborted) return;
+      clearTimeout(watchdog);
+      socket = undefined;
+      connection.close();
+      void reconnect(code);
+    }
+
+    function connect() {
+      receivedSnapshot = false;
+      feed = undefined;
+      lastFrameAt = Date.now();
+      let connection: WebSocket;
+      try {
+        connection = new WebSocket(marketStreamUrl(window.location.origin, selection));
+      } catch {
+        publish("disconnected");
+        return;
+      }
+      socket = connection;
+      watchdog = setTimeout(() => disconnect(connection, 1006), streamTimeout);
+
+      connection.onclose = ({ code }) => disconnect(connection, code);
+      connection.onmessage = ({ data }) => {
+        if (socket !== connection || abort.signal.aborted) return;
+        const frame = parseMarketFrame(data, selection);
+        if (!frame) return;
+        if (frame.type === "snapshot") {
+          if (receivedSnapshot) return;
+          receivedSnapshot = true;
+          snapshotReceivedAt = Date.now();
+          clearTimeout(watchdog);
+          snapshot = frame;
+        } else {
+          if (!receivedSnapshot || !snapshot) return;
+          if (frame.type === "status") feed = frame.state;
+          else snapshot = updateSnapshot(snapshot, frame);
+        }
+        lastFrameAt = Date.now();
+        if (lastFrameAt - snapshotReceivedAt >= streamTimeout) attempts = 0;
+        publish("connected");
+      };
+    }
+
+    connect();
+    const freshnessTimer = setInterval(() => {
+      if (!socket || !receivedSnapshot) return;
+      if (Date.now() - lastFrameAt >= streamTimeout) disconnect(socket, 1006);
+      else publish(lastConnection);
+    }, 5000);
+
+    return () => {
+      abort.abort();
+      clearTimeout(watchdog);
+      clearTimeout(retryTimer);
+      clearInterval(freshnessTimer);
+      if (socket) {
+        socket.onclose = null;
+        socket.onmessage = null;
+        socket.close();
+      }
+    };
+  }, [enabled, instrumentId, request, revision]);
+
+  function retry() {
+    setRevision((current) => current + 1);
+  }
+
+  return { ...(current ? settled.market : connecting), retry };
+}

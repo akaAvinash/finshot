@@ -90,9 +90,13 @@ async def _selection(websocket: WebSocket, hub: MarketStreamHub) -> tuple[str, A
     timeframe = params["timeframe"]
     if not _INSTRUMENT.fullmatch(instrument_id) or timeframe not in TIMEFRAMES:
         raise invalid
+    # A cold catalog download is bounded like the first snapshot, so a stalled
+    # one cannot hold the handshake open.
+    limit = websocket.app.state.settings.market_stream_snapshot_timeout_seconds
     try:
-        known = await hub.source.has_instrument(instrument_id)
-    except SourceUnavailableError:
+        async with asyncio.timeout(limit):
+            known = await hub.source.has_instrument(instrument_id)
+    except (SourceUnavailableError, TimeoutError):
         raise _unavailable() from None
     if not known:
         raise invalid

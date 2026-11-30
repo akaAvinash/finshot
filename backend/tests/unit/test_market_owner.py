@@ -33,6 +33,7 @@ ROWS = [
     "5633,22,BAJAJ-AUTO,BAJAJ AUTO,0,,0,0.05,1,EQ,NSE,NSE",
     "100,1,RELIANCE-BE,RELIANCE BE SERIES,0,,0,0.05,1,EQ,NSE,NSE",
     "256265,1001,NIFTY 50,NIFTY 50,0,,0,0,0,EQ,INDICES,NSE",
+    "259849,1015,NIFTY IT,NIFTY IT,0,,0,0,0,EQ,INDICES,NSE",
     "260105,1016,NIFTY BANK,NIFTY BANK,0,,0,0,0,EQ,INDICES,NSE",
     "999,9,RELIANCE24DECFUT,RELIANCE,0,2026-12-31,0,0.05,500,FUT,NFO-FUT,NFO",
     "888,8,GOLDBEES,GOLD ETF,0,,0,0.01,1,EQ,BSE,BSE",
@@ -313,6 +314,10 @@ async def test_history_of_a_catalog_instrument_uses_its_own_token(tmp_path: Path
     candles = await source.history("NSE:BAJAJ-AUTO", "1D")
     assert len(candles) == 1 and candles[0].close == 105
     assert any(r.url.path.startswith("/instruments/historical/5633/") for r in seen)
-    # An index from the catalog carries no volume.
-    index_candles = await source.history("NSE:NIFTY50", "1D")
+    # An index that is only in the broker catalog (not one of the built-in four)
+    # is streamed under its normalised id and carries no volume.
+    assert await source.has_instrument("NSE:NIFTYIT")
+    index_candles = await source.history("NSE:NIFTYIT", "1D")
     assert index_candles[0].volume is None
+    assert any(r.url.path.startswith("/instruments/historical/259849/") for r in seen)
+    assert "NSE:NIFTYIT" not in {"NSE:NIFTY50", "NSE:BANKNIFTY", "NSE:FINNIFTY", "NSE:INDIAVIX"}

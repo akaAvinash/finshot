@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -18,6 +19,7 @@ from app.market.stream.source import MockTickSource, Subscriptions
 from tests.support import ORIGIN, OTHER_PHONE, PHONE, Browser, FakeClock, db_rows
 from tests.unit.test_market_stream_hub import stream_errors
 
+NOW_UTC = datetime(2026, 11, 27, 6, 0, tzinfo=UTC)
 PATH = "wss://testserver/api/v1/market/stream"
 URL = f"{PATH}?instrumentId=NSE:RELIANCE&timeframe=5m"
 HEADERS = {"origin": ORIGIN}
@@ -295,3 +297,23 @@ def test_refused_selection_does_not_renew_the_owner_session(
     assert denial(client, f"{PATH}?instrumentId=NSE:RELIANCE&timeframe=2m").status_code == 400
     after = db_rows(db_url, "SELECT last_seen_at FROM sessions")[0]["last_seen_at"]
     assert after == before
+
+
+class StalledLookupSource(MockTickSource):
+    """Cannot say whether it knows an instrument: a cold catalog download that hangs."""
+
+    async def has_instrument(self, instrument_id: str) -> bool:
+        await asyncio.Event().wait()
+        return True
+
+
+def test_a_stalled_catalog_lookup_is_503_not_a_hung_handshake(
+    owner_stream: Callable[..., tuple[TestClient, Browser]],
+) -> None:
+    client, _ = owner_stream(
+        source=StalledLookupSource(lambda: NOW_UTC), market_stream_snapshot_timeout_seconds=0.2
+    )
+    started = time.monotonic()
+    denied = denial(client)
+    assert denied.status_code == 503 and denied.json()["code"] == "MARKET_STREAM_UNAVAILABLE"
+    assert time.monotonic() - started < 3

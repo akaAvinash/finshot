@@ -670,12 +670,7 @@ class LiveOrderService:
         except BrokerRejected:
             refreshed = await self._refresh_after_cancel(key)
             if refreshed.exchange_status in TERMINAL_STATUSES:
-                async with self._sessions() as db, db.begin():
-                    await db.execute(
-                        update(LiveSubmission)
-                        .where(LiveSubmission.id == key)
-                        .values(cancel_state=None, updated_at=self._clock())
-                    )
+                await self._set_cancel_state(key, None, claim=now)
                 raise _error(409, "ORDER_NOT_OPEN", "The order is no longer open.") from None
             cancel_state = "unknown"
         except BrokerUnknown:
@@ -686,23 +681,27 @@ class LiveOrderService:
         except BaseException:
             # Interrupted (for example the request was cancelled): free the
             # claim so a later cancel can retry, then let the interruption go on.
-            await asyncio.shield(self._set_cancel_state(key, "unknown"))
+            await asyncio.shield(self._set_cancel_state(key, "unknown", claim=now))
             raise
 
-        async with self._sessions() as db, db.begin():
-            await db.execute(
-                update(LiveSubmission)
-                .where(LiveSubmission.id == key)
-                .values(cancel_state=cancel_state, updated_at=self._clock())
-            )
+        await self._set_cancel_state(key, cancel_state, claim=now)
         refreshed = await self._refresh_after_cancel(key)
         return submission_out(refreshed)
 
-    async def _set_cancel_state(self, key: uuid.UUID, cancel_state: str | None) -> None:
+    async def _set_cancel_state(
+        self, key: uuid.UUID, cancel_state: str | None, *, claim: datetime
+    ) -> None:
+        """Write a cancel result only while this request still owns its claim
+        (the timestamp it recorded); a request that lost the claim to a later
+        attempt leaves the newer result alone."""
         async with self._sessions() as db, db.begin():
             await db.execute(
                 update(LiveSubmission)
-                .where(LiveSubmission.id == key)
+                .where(
+                    LiveSubmission.id == key,
+                    LiveSubmission.cancel_state == "requested",
+                    LiveSubmission.cancel_requested_at == claim,
+                )
                 .values(cancel_state=cancel_state, updated_at=self._clock())
             )
 

@@ -310,7 +310,8 @@ def test_concurrent_requests_with_one_key_send_one_order(live: Callable[..., Liv
         )
 
     results = client.portal.call(both)  # type: ignore[union-attr]
-    assert sorted(r.status_code for r in results) == [200, 201]
+    statuses = sorted(r.status_code for r in results)
+    assert statuses[0] in (200, 202) and statuses[1] == 201  # replay may see it in flight
     assert broker.place_calls == 1
     rows = db_rows(DB_URL or "", "SELECT count(*) AS n FROM live_submissions")
     assert rows[0]["n"] == 1
@@ -571,7 +572,8 @@ def test_a_retry_with_the_last_allowance_replays_instead_of_failing(
         )
 
     results = client.portal.call(both)  # type: ignore[union-attr]
-    assert sorted(r.status_code for r in results) == [200, 201]
+    statuses = sorted(r.status_code for r in results)
+    assert statuses[0] in (200, 202) and statuses[1] == 201  # replay may see it in flight
     assert broker.place_calls == 1
 
 
@@ -636,3 +638,24 @@ def test_lookup_stays_available_when_new_orders_are_disabled(
 def test_simulated_order_ids_do_not_repeat_across_brokers(clock: FakeClock) -> None:
     first, second = SimulatedBroker(clock), SimulatedBroker(clock)
     assert first._run_id != second._run_id
+
+
+def test_a_cancel_that_lost_its_claim_does_not_overwrite_the_newer_result(
+    live: Callable[..., LiveSetup], clock: FakeClock
+) -> None:
+    browser, broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    key = resting_order(browser, broker)
+    claim = clock.now
+    db_rows(
+        DB_URL or "",
+        "UPDATE live_submissions SET cancel_state = 'confirmed', cancel_requested_at = :t"
+        " WHERE id = :k",
+        t=claim + timedelta(seconds=40),
+        k=uuid.UUID(key),
+    )
+    client.portal.call(  # type: ignore[union-attr]
+        lambda: service._set_cancel_state(uuid.UUID(key), "unknown", claim=claim)
+    )
+    rows = db_rows(DB_URL or "", "SELECT cancel_state FROM live_submissions")
+    assert rows[0]["cancel_state"] == "confirmed"

@@ -86,7 +86,7 @@ export function StagingDashboard({ today: initialDate }: { today: string }) {
         description="The market API is unavailable. Paper data can still load."
         action={<Button variant="outline" onClick={retry}>Retry market data</Button>} />}
       {market && <div className="space-y-3">
-        <MarketSession overview={market.overview} />
+        <MarketSession {...market.overview} />
         {indices.length > 0 ? <MarketStrip indices={indices} label={market.overview.source === "demo" ? "Backend demo market indices" : "Market indices"} />
           : <p className="text-sm text-muted-foreground">No index quotes in this market snapshot.</p>}
       </div>}

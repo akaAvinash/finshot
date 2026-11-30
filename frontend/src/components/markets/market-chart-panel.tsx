@@ -13,15 +13,15 @@ import { CandlestickChart } from "./candlestick-chart";
 import { WatchlistToggle } from "./instrument-search";
 import { formatMarketTime } from "./market-format";
 import { QuoteChange } from "./market-summary";
-import { useLiveMarket } from "./use-live-market";
+import type { LiveMarketView } from "./use-live-market";
 import { useMarketCandles, type ChartRequest } from "./use-market-data";
 
 export function MarketChartPanel({ instrument, quote, request, mode, stream, watched, onTimeframe, onToggle, onRestore }: {
   instrument: Instrument;
-  quote: InstrumentQuote;
+  quote?: InstrumentQuote;
   request: ChartRequest;
   mode: MarketMode;
-  stream?: MarketStreamMode;
+  stream?: { provider: MarketStreamMode; market: LiveMarketView };
   watched: boolean;
   onTimeframe: (timeframe: MarketTimeframe) => void;
   onToggle: (instrument: Instrument, add: boolean) => void;
@@ -29,23 +29,24 @@ export function MarketChartPanel({ instrument, quote, request, mode, stream, wat
 }) {
   const { timeframe } = request;
   const rest = useMarketCandles(request, mode, instrument.id, !stream);
-  const live = useLiveMarket(Boolean(stream), instrument.id, request);
+  const live = stream?.market;
   const result = stream ? undefined : rest;
-  const currentQuote = stream ? live.snapshot?.quote : quote;
-  const streamLabel = stream === "kite" ? "Zerodha stream" : "Simulated stream";
-  const state = live.connection === "connected" ? live.feed : live.connection;
+  const currentQuote = stream ? live?.snapshot?.quote : quote;
+  const isKite = stream?.provider === "kite";
+  const streamLabel = isKite ? "Zerodha stream" : "Simulated stream";
+  const state = live?.connection === "connected" ? live.feed : live?.connection;
   const messages = {
     connecting: "Connecting to the market stream…",
     reconnecting: "Market stream interrupted. Reconnecting…",
     disconnected: "Market stream disconnected.",
     "signed-out": "Your session ended. Sign in again to view this chart.",
     forbidden: "This account cannot access the market stream.",
-    live: stream === "kite" ? "Live quotes" : "Simulated quotes",
+    live: isKite ? "Live quotes" : "Simulated quotes",
     closed: "Market closed",
     stale: "Showing stale quotes and candles.",
     unavailable: "Market feed unavailable.",
   };
-  const liveHistory = live.snapshot?.history;
+  const liveHistory = live?.snapshot?.history;
   const empty = result?.status === "ready" && !result.data.candles.length;
 
   return (
@@ -79,7 +80,7 @@ export function MarketChartPanel({ instrument, quote, request, mode, stream, wat
         <span className="whitespace-nowrap text-xs text-muted-foreground">INR · IST</span>
       </div>
 
-      {stream && (
+      {live && (
         <>
           {state && <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3 text-xs text-muted-foreground sm:px-5">
             <p role="status">{messages[state]}</p>
@@ -87,9 +88,9 @@ export function MarketChartPanel({ instrument, quote, request, mode, stream, wat
           </div>}
           {liveHistory?.candles.length ? (
             <>
-              <CandlestickChart candles={liveHistory.candles} timeframe={timeframe} source={stream === "kite" ? "market" : "demo"} />
+              <CandlestickChart candles={liveHistory.candles} timeframe={timeframe} source={isKite ? "market" : "demo"} />
               <p className="border-t border-border px-4 py-2.5 text-xs text-muted-foreground sm:px-5">
-                {stream === "kite" ? "Last exchange quote" : "Last simulated quote"} · <time dateTime={live.snapshot?.asOf}>{formatMarketTime(liveHistory.asOf)}</time>
+                {isKite ? "Last exchange quote" : "Last simulated quote"} · <time dateTime={liveHistory.asOf}>{formatMarketTime(liveHistory.asOf)}</time>
               </p>
             </>
           ) : <div className="grid min-h-72 place-items-center px-5 text-center text-sm text-muted-foreground">

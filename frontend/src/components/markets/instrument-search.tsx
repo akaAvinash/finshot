@@ -1,11 +1,13 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Search, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input, Label } from "@/components/ui/input";
-import type { Instrument, MarketSource } from "@/lib/api/market-types";
+import { ownerMarketClient } from "@/lib/api/market-client";
+import type { Instrument, MarketSource, OwnerInstrumentSearch } from "@/lib/api/market-types";
+import { stagingError } from "@/lib/api/staging-client";
 import { searchInstruments } from "@/lib/market/search";
 import { cn } from "@/lib/utils";
 
@@ -24,13 +26,14 @@ export function WatchlistToggle({ instrument, saved, onToggle }: {
   );
 }
 
-export function InstrumentSearch({ open, onOpenChange, instruments, source, watchlist, onSelect, onToggle, onClose }: {
+export function InstrumentSearch({ open, onOpenChange, instruments, source, ownerSearch, watchlist, onSelect, onToggle, onClose }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   instruments: Instrument[];
   source: MarketSource;
+  ownerSearch: boolean;
   watchlist: string[];
-  onSelect: (id: string) => void;
+  onSelect: (instrument: Instrument) => void;
   onToggle: (instrument: Instrument, add: boolean) => void;
   onClose: () => void;
 }) {
@@ -45,8 +48,8 @@ export function InstrumentSearch({ open, onOpenChange, instruments, source, watc
             <DialogTitle>Find an instrument</DialogTitle>
             <DialogDescription>{source === "demo" ? "Demo catalog. Search sample NSE instruments by symbol or name." : "Search NSE instruments by symbol or name."}</DialogDescription>
           </div>
-          <SearchResults instruments={instruments} watchlist={watchlist} onSelect={(id) => {
-            onSelect(id);
+          <SearchResults instruments={instruments} watchlist={watchlist} ownerSearch={ownerSearch} onSelect={(instrument) => {
+            onSelect(instrument);
             onOpenChange(false);
           }} onToggle={onToggle} />
         </DialogContent>
@@ -55,30 +58,69 @@ export function InstrumentSearch({ open, onOpenChange, instruments, source, watc
   );
 }
 
-function SearchResults({ instruments, watchlist, onSelect, onToggle }: {
+function SearchResults({ instruments, watchlist, ownerSearch, onSelect, onToggle }: {
   instruments: Instrument[];
   watchlist: string[];
-  onSelect: (id: string) => void;
+  ownerSearch: boolean;
+  onSelect: (instrument: Instrument) => void;
   onToggle: (instrument: Instrument, add: boolean) => void;
 }) {
   const [query, setQuery] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [remote, setRemote] = useState<{ query: string; revision: number } & ({ data: OwnerInstrumentSearch } | { error: string })>();
   const inputId = useId();
-  const results = searchInstruments(instruments, query);
+  const term = query.trim();
+  const current = remote?.query === term && remote.revision === revision ? remote : undefined;
+  const data = current && "data" in current ? current.data : undefined;
+  const error = current && "error" in current ? current.error : undefined;
+  const results = ownerSearch ? data?.instruments ?? [] : searchInstruments(instruments, query);
+
+  useEffect(() => {
+    if (!ownerSearch || !term) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      ownerMarketClient.searchInstruments(term, controller.signal)
+        .then((data) => {
+          if (!controller.signal.aborted) setRemote({ query: term, revision, data });
+        })
+        .catch((error) => {
+          if (!controller.signal.aborted) setRemote({ query: term, revision, error: stagingError(error, "Instrument search is temporarily unavailable.") });
+        });
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [ownerSearch, term, revision]);
+
+  let emptyMessage = "No instruments match your search.";
+  if (ownerSearch && !term) emptyMessage = "Enter an NSE symbol or instrument name.";
+  else if (ownerSearch && !current) emptyMessage = "Searching instruments…";
 
   return (
     <>
       <div className="relative">
         <Label htmlFor={inputId} className="sr-only">Search instruments</Label>
         <Search aria-hidden className="pointer-events-none absolute left-3 top-3.5 size-4 text-muted-foreground" />
-        <Input id={inputId} type="search" value={query} onChange={(event) => setQuery(event.target.value)}
+        <Input id={inputId} type="search" maxLength={100} value={query} onChange={(event) => {
+          if (event.target.value.trim() !== term) setRemote(undefined);
+          setQuery(event.target.value);
+        }}
           placeholder="Try NIFTY 50 or HDFC Bank" className="pl-9" />
       </div>
-      <p className="sr-only" role="status">{results.length} instruments found</p>
-      {results.length > 0 ? (
+      {results.length > 0 && <p className={data?.truncated ? "text-xs text-muted-foreground" : "sr-only"} role="status">
+        {results.length} instruments found{data?.truncated && ". Refine your search for a narrower list."}
+      </p>}
+      {ownerSearch && error ? (
+        <div className="space-y-2 rounded-lg border border-border p-3 text-sm">
+          <p role="alert">{error}</p>
+          <Button size="sm" variant="outline" onClick={() => setRevision((current) => current + 1)}>Retry search</Button>
+        </div>
+      ) : results.length > 0 ? (
         <ul aria-label="Instruments" className="-mx-1 max-h-[45dvh] divide-y divide-border overflow-y-auto px-1">
           {results.map((instrument) => (
             <li key={instrument.id} className="flex min-w-0 items-center gap-1 py-1">
-              <button type="button" aria-label={`Select ${instrument.symbol}`} onClick={() => onSelect(instrument.id)}
+              <button type="button" aria-label={`Select ${instrument.symbol}`} onClick={() => onSelect(instrument)}
                 className="min-w-0 flex-1 rounded-md px-2 py-2 text-left hover:bg-surface-raised">
                 <span className="block truncate text-sm font-semibold">{instrument.symbol}</span>
                 <span className="block truncate text-xs text-muted-foreground">{instrument.name} · {instrument.exchange}</span>
@@ -88,7 +130,7 @@ function SearchResults({ instruments, watchlist, onSelect, onToggle }: {
           ))}
         </ul>
       ) : (
-        <p className="rounded-lg border border-border px-3 py-8 text-center text-sm text-muted-foreground">No instruments match your search.</p>
+        <p role="status" className="rounded-lg border border-border px-3 py-8 text-center text-sm text-muted-foreground">{emptyMessage}</p>
       )}
     </>
   );

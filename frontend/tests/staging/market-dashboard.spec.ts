@@ -12,7 +12,15 @@ test.beforeEach(async ({ request }) => {
 test("keeps the Zerodha chart disabled for other FinShot accounts", async ({ page }) => {
   const sockets: string[] = [];
   await page.routeWebSocket("**/api/v1/market/stream?*", (socket) => { sockets.push(socket.url()); });
+  const quotes = "/api/v1/market/owner/quotes?instrumentIds=NSE%3ANIFTY50";
+  const search = "/api/v1/market/owner/instruments?query=NIFTY&limit=20";
+  for (const path of [quotes, search]) expect((await page.request.get(path)).status()).toBe(401);
   await signInStaging(page, "/markets");
+  for (const path of [quotes, search]) {
+    const response = await page.request.get(path);
+    expect(response.status()).toBe(403);
+    expect(await response.json()).toMatchObject({ code: "MARKET_OWNER_FORBIDDEN" });
+  }
   await page.goto("/markets");
   await expect(page.getByRole("group", { name: "Demo 15m candlestick chart" }).locator("canvas").first()).toBeVisible();
   await expect(page.getByText("Zerodha stream", { exact: true })).toHaveCount(0);
@@ -96,11 +104,21 @@ test("clears the last chart if its session ends after the socket retry budget is
   expect(sockets).toHaveLength(4);
 });
 
-test("renders owner snapshots, updates candles without replacing the chart, and reconnects", async ({ page }) => {
+test("wires owner quotes and search independently of the chart stream and demo data", async ({ page, request }) => {
   const sockets: WebSocketRoute[] = [];
   const cancelled: WebSocketRoute[] = [];
   const restCandles: string[] = [];
-  page.on("request", (request) => { if (new URL(request.url()).pathname.endsWith("/candles")) restCandles.push(request.url()); });
+  const publicMarketRequests: string[] = [];
+  const batches: string[][] = [];
+  await signInStaging(page, "/markets", ownerPhone);
+  await expect(page.getByRole("region", { name: "Backend demo market indices" })).toBeVisible();
+
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/candles")) restCandles.push(request.url());
+    if (["/api/v1/market/overview", "/api/v1/market/instruments"].includes(url.pathname)) publicMarketRequests.push(url.pathname);
+    if (url.pathname === "/api/v1/market/owner/quotes") batches.push(url.searchParams.get("instrumentIds")?.split(",") ?? []);
+  });
   await page.routeWebSocket("**/api/v1/market/stream?*", (socket) => {
     sockets.push(socket);
     socket.onClose(() => { cancelled.push(socket); });
@@ -123,24 +141,58 @@ test("renders owner snapshots, updates candles without replacing the chart, and 
     socket.send(JSON.stringify({ type: "status", state: "live", sentAt: new Date().toISOString() }));
   }
 
-  await signInStaging(page, "/markets", ownerPhone);
+  expect((await request.post(`${fixture}/market/unavailable`)).status()).toBe(204);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/markets");
   const chart = page.getByRole("region", { name: "NIFTY 50", exact: true });
+  const details = page.getByRole("region", { name: "Instrument details" });
+  const watchlist = page.getByRole("region", { name: /^Watchlist/ });
+  const overview = page.getByRole("region", { name: "Market overview" });
   await expect(chart.getByText("Connecting to the market stream…")).toBeVisible();
-  await expect(chart.getByText("₹23,123.45", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("main").getByText("₹23,123.45", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Market quotes could not load" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Find instrument" })).toBeEnabled();
+  await expect(details.getByText("Waiting for quote")).toBeVisible();
   await expect.poll(() => sockets.length).toBe(1);
   const [first] = sockets;
   sendSnapshot(first, 23450);
   await expect(chart.getByText("Live quotes")).toBeVisible();
   await expect(chart.getByText("₹23,450.00", { exact: true }).first()).toBeVisible();
+  await expect(details.getByText("Live exchange quote")).toBeVisible();
+  await expect(details.getByRole("definition").filter({ hasText: "₹23,105.00" })).toBeVisible();
+  const niftyOverview = overview.getByRole("button", { name: "View NIFTY 50 market overview" });
+  await expect(niftyOverview).toContainText("Quote unavailable");
+  const watchedNifty = watchlist.getByRole("button", { name: "View NIFTY 50 from watchlist" });
+  await expect(watchedNifty).toContainText("Quote unavailable");
+  expect(batches[0]).toEqual(["NSE:NIFTY50", "NSE:BANKNIFTY", "NSE:FINNIFTY", "NSE:RELIANCE", "NSE:HDFCBANK", "NSE:SBIN"]);
+  await page.getByRole("button", { name: "Find instrument" }).click();
+  await page.getByRole("searchbox", { name: "Search instruments" }).fill("mahindra");
+  await expect(page.getByRole("alert").filter({ hasText: "Instrument search is temporarily unavailable." })).toBeVisible();
+  await page.keyboard.press("Escape");
+  expect((await request.post(`${fixture}/market/ready`)).status()).toBe(204);
+  await page.route("**/api/v1/market/owner/quotes?*", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), source: "demo" } });
+  }, { times: 1 });
+  await page.getByRole("button", { name: "Retry market quotes" }).click();
+  await expect(page.getByRole("heading", { name: "Market quotes could not load" })).toBeVisible();
+  await expect(niftyOverview).toContainText("Quote unavailable");
+  await page.getByRole("button", { name: "Retry market quotes" }).click();
+  await expect(niftyOverview).toContainText("₹23,200.00");
+  await expect(watchedNifty).toContainText("₹23,200.00");
+  await expect(watchlist.getByRole("button", { name: "View SBIN from watchlist" })).toContainText("Stale quote");
+  await expect(watchlist.getByRole("button", { name: "View BANKNIFTY from watchlist" })).toContainText("Quote unavailable");
+  expect(sockets).toHaveLength(1);
   const canvas = chart.getByRole("group", { name: "Market 15m candlestick chart" }).locator("canvas").first();
   await expect(canvas).toBeVisible();
   await canvas.evaluate((element) => element.setAttribute("data-original-canvas", "true"));
   first.send(JSON.stringify({ type: "update", timeframe: "15m", asOf: new Date().toISOString(),
-    quote: quote("NSE:NIFTY50", 23510), candle: candle(23510) }));
+    quote: { ...quote("NSE:NIFTY50", 23510), high: 23900 }, candle: candle(23510) }));
   await expect(chart.getByText("₹23,510.00", { exact: true }).first()).toBeVisible();
   await expect(chart.getByRole("definition").filter({ hasText: "₹23,510.00" })).toBeVisible();
+  await expect(details.getByRole("definition").filter({ hasText: "₹23,900.00" })).toBeVisible();
+  await expect(watchedNifty).toContainText("₹23,200.00");
+  await expect(niftyOverview).toContainText("₹23,200.00");
   // The component suite also checks the data sent to the candlestick series.
   await expect(canvas).toHaveAttribute("data-original-canvas", "true");
 
@@ -148,6 +200,7 @@ test("renders owner snapshots, updates candles without replacing the chart, and 
     quote: quote("NSE:NIFTY50", 23700), candle: candle(23700) }));
   first.send(JSON.stringify({ type: "status", state: "stale", sentAt: new Date().toISOString() }));
   await expect(chart.getByText("Showing stale quotes and candles.")).toBeVisible();
+  await expect(details.getByText("Stale quote")).toBeVisible();
   await expect(chart.getByText("₹23,700.00", { exact: true })).toHaveCount(0);
   await first.close({ code: 1012 });
   await expect(chart.getByText("Market stream interrupted. Reconnecting…")).toBeVisible();
@@ -165,7 +218,11 @@ test("renders owner snapshots, updates candles without replacing the chart, and 
   await expect(chart.getByRole("group", { name: "Market 5m candlestick chart" }).locator("canvas").first()).toBeVisible();
 
   await page.getByRole("button", { name: "Find instrument" }).click();
+  await page.getByRole("searchbox", { name: "Search instruments" }).fill("mahindra");
+  await page.getByRole("button", { name: "Add M&M to watchlist" }).click();
   await page.getByRole("button", { name: "Select M&M", exact: true }).click();
+  await expect(watchlist.getByRole("button", { name: "View M&M from watchlist" })).toContainText("₹2,780.00");
+  expect(batches.at(-1)).toContain("NSE:M&M");
   await expect.poll(() => sockets.length).toBe(4);
   expect(new URL(sockets[3].url()).searchParams.get("instrumentId")).toBe("NSE:M&M");
   const selected = page.getByRole("region", { name: "M&M", exact: true });
@@ -175,7 +232,11 @@ test("renders owner snapshots, updates candles without replacing the chart, and 
   await sockets[3].close({ code: 4401 });
   await expect(selected.getByText("Your session ended. Sign in again to view this chart.")).toBeVisible();
   await expect(selected.getByRole("group", { name: "Market 5m candlestick chart" })).toHaveCount(0);
+  await expect(details.getByText("Quote unavailable", { exact: true })).toBeVisible();
+  await expect(details.getByRole("definition")).toHaveCount(0);
+  await expect(niftyOverview).toContainText("Quote unavailable");
   expect(restCandles).toEqual([]);
+  expect(publicMarketRequests).toEqual([]);
 });
 
 test("shows backend quotes and paper figures and keeps their failures independent", async ({ page, request }) => {

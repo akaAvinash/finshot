@@ -56,7 +56,7 @@ async def check(settings: Settings, instrument_id: str, repeat: int) -> int:
                     f"quote ok: bid {quote.bid_paise / 100:.2f} ask {quote.ask_paise / 100:.2f}"
                     f" age {age:.1f}s cold {_ms(timings[0])}"
                 )
-            await asyncio.sleep(0.4)  # Kite allows one quote request a second; stay near it
+            await asyncio.sleep(1.0)  # Kite allows one quote request a second
         if len(timings) > 1:
             warm = sorted(timings[1:])
             print(

@@ -35,7 +35,12 @@ def make_kite(tmp: Path) -> tuple[Callable[[FakeClock], KiteOrderBroker], list[F
         fake.quotes[SBIN] = (400.00, 400.50)
         holder.append(fake)
         return KiteOrderBroker(
-            api_key="K", token_file=str(token), clock=clock, transport=fake.transport()
+            api_key="K",
+            token_file=str(token),
+            clock=clock,
+            transport=fake.transport(),
+            read_interval_seconds=0,
+            quote_interval_seconds=0,
         )
 
     return factory, holder

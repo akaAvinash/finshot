@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Callable
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -57,6 +58,9 @@ API_ROOT = "https://api.kite.trade"
 IST = ZoneInfo("Asia/Kolkata")
 _DEFINITE_REFUSALS = frozenset({400, 403, 429})
 _PAISE = Decimal(100)
+READ_INTERVAL_SECONDS = 0.15  # about 6 reads a second, under Kite's 10
+QUOTE_INTERVAL_SECONDS = 1.05  # Kite allows one quote request a second
+RATE_LIMIT_COOLDOWN_SECONDS = 1.0
 
 
 class _Refused(BrokerRejected):
@@ -121,6 +125,8 @@ class KiteOrderBroker:
         clock: Callable[[], datetime],
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 3.0,
+        read_interval_seconds: float = READ_INTERVAL_SECONDS,
+        quote_interval_seconds: float = QUOTE_INTERVAL_SECONDS,
     ) -> None:
         self._api_key = api_key
         self._token_file = Path(token_file)
@@ -134,6 +140,15 @@ class KiteOrderBroker:
             ),
         )
         self._keep_warm_task: asyncio.Task[None] | None = None
+        # Kite allows 10 reads a second and 1 quote a second. Reads are spaced so the
+        # probe's polling stays under that, and a 429 pauses reads for a while. Orders
+        # and cancels are never delayed by this.
+        self._read_interval = read_interval_seconds
+        self._quote_interval = quote_interval_seconds
+        self._pace_lock = asyncio.Lock()
+        self._next_read = 0.0
+        self._next_quote = 0.0
+        self._cooldown_until = 0.0
 
     # --- lifecycle -----------------------------------------------------------
     def start_keep_warm(self, interval_seconds: float = 10.0) -> None:
@@ -248,7 +263,7 @@ class KiteOrderBroker:
         order_id = str(row.get("order_id") or "")
         if not order_id:
             raise BrokerUnknown("bad order")
-        filled = row.get("filled_quantity", 0)
+        filled = row.get("filled_quantity")
         if isinstance(filled, bool) or not isinstance(filled, int) or filled < 0:
             raise BrokerUnknown("bad filled quantity")
         average = row.get("average_price")
@@ -312,7 +327,17 @@ class KiteOrderBroker:
             response = await self._request(method, path, params=params, data=data)
         except (httpx.HTTPError, OSError):
             raise BrokerUnknown("transport error") from None
+        if response.status_code == 429:
+            self._cooldown_until = time.monotonic() + RATE_LIMIT_COOLDOWN_SECONDS
         if response.status_code in _DEFINITE_REFUSALS and definite_on_4xx:
+            # A refusal is definite only with Kite's own JSON error body. An HTML page
+            # from a proxy, or a body that does not parse, leaves the outcome unclear.
+            try:
+                error = response.json()
+            except ValueError:
+                error = None
+            if not isinstance(error, dict) or error.get("status") != "error":
+                raise BrokerUnknown(f"kite http {response.status_code} without error body")
             logger.warning("kite_order_refused", status=response.status_code, method=method)
             raise _Refused(response.status_code)
         if response.status_code != 200:
@@ -334,6 +359,21 @@ class KiteOrderBroker:
         params: dict[str, str] | None = None,
         data: dict[str, str] | None = None,
     ) -> httpx.Response:
-        return await self._http.request(
-            method, path, params=params, data=data, headers=self._headers()
-        )
+        headers = self._headers()
+        if method == "GET":
+            await self._pace(path)
+        return await self._http.request(method, path, params=params, data=data, headers=headers)
+
+    async def _pace(self, path: str) -> None:
+        """Space reads (and quotes more widely) and honour a recent 429."""
+        async with self._pace_lock:
+            now = time.monotonic()
+            gate = max(self._next_read, self._cooldown_until)
+            if path == "/quote":
+                gate = max(gate, self._next_quote)
+            if gate > now:
+                await asyncio.sleep(gate - now)
+            now = time.monotonic()
+            self._next_read = now + self._read_interval
+            if path == "/quote":
+                self._next_quote = now + self._quote_interval

@@ -42,7 +42,12 @@ def kite(tmp_path: Path) -> tuple[KiteOrderBroker, FakeKite]:
     token = tmp_path / "token"
     token.write_text("secret-access-token\n")
     broker = KiteOrderBroker(
-        api_key="KEY", token_file=str(token), clock=clock, transport=fake.transport()
+        api_key="KEY",
+        token_file=str(token),
+        clock=clock,
+        transport=fake.transport(),
+        read_interval_seconds=0,
+        quote_interval_seconds=0,
     )
     return broker, fake
 
@@ -280,7 +285,9 @@ async def test_the_read_only_check_never_writes(
     monkeypatch.setattr(
         kite_check,
         "KiteOrderBroker",
-        lambda **kw: real(**kw, transport=fake.transport()),
+        lambda **kw: real(
+            **kw, transport=fake.transport(), read_interval_seconds=0, quote_interval_seconds=0
+        ),
     )
     token = tmp_path / "token"
     token.write_text("secret-access-token")
@@ -290,3 +297,85 @@ async def test_the_read_only_check_never_writes(
     assert "passed" in out and "secret-access-token" not in out
     assert {method for method, _ in fake.requests} == {"GET"}
     assert not fake.orders
+
+
+async def test_a_resting_day_order_can_be_cancelled(kite: tuple[KiteOrderBroker, FakeKite]) -> None:
+    broker, fake = kite
+    fake.quotes[SBIN] = (400.00, 400.50)
+    placed = await broker.place(order(validity="DAY", limit_price_paise=30_000))
+    state = await broker.order_state(placed.broker_order_id)
+    assert state is not None and (state.status, state.filled_quantity) == ("open", 0)
+    await broker.cancel(placed.broker_order_id)
+    cancelled = await broker.order_state(placed.broker_order_id)
+    assert cancelled is not None and cancelled.status == "cancelled"
+
+
+async def test_a_row_without_filled_quantity_is_an_unknown_outcome(
+    kite: tuple[KiteOrderBroker, FakeKite],
+) -> None:
+    broker, fake = kite
+    placed = await broker.place(order())
+    del fake.orders[placed.broker_order_id]["filled_quantity"]
+    with pytest.raises(BrokerUnknown):
+        await broker.order_state(placed.broker_order_id)
+    fake.place_script.append("no_fill")
+    unfilled = await broker.place(order(tag="TRDY"))  # an explicit 0 stays valid
+    state = await broker.order_state(unfilled.broker_order_id)
+    assert state is not None and state.filled_quantity == 0
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (400, "<html>bad gateway page</html>"),
+        (403, "{not json"),
+        (429, '{"status": "success", "data": {}}'),
+    ],
+)
+async def test_a_4xx_without_a_kite_error_body_is_unknown_not_a_refusal(
+    tmp_path: Path, status: int, body: str
+) -> None:
+    token = tmp_path / "t"
+    token.write_text("x")
+    broker = KiteOrderBroker(
+        api_key="K",
+        token_file=str(token),
+        clock=FakeClock(),
+        transport=httpx.MockTransport(lambda _r: httpx.Response(status, text=body)),
+    )
+    with pytest.raises(BrokerUnknown):
+        await broker.place(order())
+
+
+async def test_reads_are_spaced_and_a_429_pauses_them_but_orders_are_not_delayed(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    token = tmp_path / "t"
+    token.write_text("x")
+    fake = FakeKite(FakeClock())
+    fake.quotes[SBIN] = (400.00, 400.50)
+    broker = KiteOrderBroker(
+        api_key="K",
+        token_file=str(token),
+        clock=FakeClock(),
+        transport=fake.transport(),
+        read_interval_seconds=0.1,
+        quote_interval_seconds=0.3,
+    )
+    started = time.monotonic()
+    await broker.find_by_tag("A")
+    await broker.find_by_tag("B")
+    assert time.monotonic() - started >= 0.09  # the second read waited
+    started = time.monotonic()
+    await broker.quote(SBIN)
+    await broker.quote(SBIN)
+    assert time.monotonic() - started >= 0.29  # quotes are spaced wider
+    broker._cooldown_until = time.monotonic() + 0.4  # as after a 429
+    started = time.monotonic()
+    await broker.place(order())  # an order never waits for the read cooldown
+    assert time.monotonic() - started < 0.2
+    started = time.monotonic()
+    await broker.find_by_tag("C")
+    assert time.monotonic() - started >= 0.3

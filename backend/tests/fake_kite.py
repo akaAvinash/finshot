@@ -92,7 +92,7 @@ class FakeKite:
             side == "SELL" and bid and price <= bid
         )
         filled = qty if marketable and behaviour != "no_fill" else 0
-        status = "COMPLETE" if filled else "CANCELLED"
+        status = "COMPLETE" if filled else ("CANCELLED" if one["validity"] == "IOC" else "OPEN")
         fill_price = ask if side == "BUY" else bid
         self.orders[order_id] = {
             "order_id": order_id,

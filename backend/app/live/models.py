@@ -33,7 +33,7 @@ class LiveSubmission(Base):
 
     __tablename__ = "live_submissions"
     __table_args__ = (
-        UniqueConstraint("user_id", "broker_tag", name="broker_tag"),
+        UniqueConstraint("user_id", "broker_tag", name="uq_live_submissions_broker_tag"),
         Index("ix_live_submissions_user_id_created_at", "user_id", "created_at"),
         CheckConstraint(
             "state IN ('pending', 'acknowledged', 'rejected', 'unknown')", name="state_valid"

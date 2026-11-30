@@ -683,3 +683,77 @@ def test_a_broker_rejected_buy_is_never_refused_by_a_losing_request(
     db_rows(DB_URL or "", "UPDATE live_probes SET state = 'buying'")
     client.portal.call(probes._refuse, uuid.UUID(probe_id))  # type: ignore[union-attr]
     assert browser.get(f"{PROBES}/{probe_id}").json()["state"] == "buying"
+
+
+def test_a_failed_kill_switch_engage_keeps_the_probe_active_until_it_works(
+    live: Callable[..., LiveSetup],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(probe_module.asyncio, "sleep", _fast_sleep)
+    browser, _, client = setup(live)
+    _, probes, alerts = hooked(client)
+    orders = client.app.state.live_orders
+    real = orders.set_kill_switch
+    calls: list[int] = []
+
+    async def flaky(*args: Any, **kw: Any) -> Any:
+        calls.append(1)
+        if len(calls) <= 6:  # the first attempt (5 tries) fails, the next round works
+            raise RuntimeError("database unavailable")
+        return await real(*args, **kw)
+
+    orders.set_kill_switch = flaky
+    _gate(client)
+    probe_id = start(browser).json()["probeId"]
+    for _ in range(100):
+        if browser.get(f"{PROBES}/{probe_id}").json()["state"] == "holding":
+            break
+        time.sleep(0.05)
+    client.portal.call(probes.recover)  # type: ignore[union-attr]
+    got = browser.get(f"{PROBES}/{probe_id}").json()
+    assert got["state"] == "exit_failed"
+    assert kill_state(browser)["engaged"] is True
+    assert "KILL_SWITCH_ENGAGE_FAILED" in alerts.names
+
+
+async def _fast_sleep(_seconds: float) -> None:
+    return None
+
+
+def test_a_marks_write_failure_after_the_buy_still_supervises_the_exit(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, broker, client = setup(live)
+    _, probes, _ = hooked(client)
+    real = probes._save
+
+    async def flaky(probe_id: Any, **values: Any) -> None:
+        if "marks" in values and "t1" in values["marks"]:
+            raise RuntimeError("write failed")
+        await real(probe_id, **values)
+
+    probes._save = flaky
+    done = run(browser)
+    assert done["state"] == "completed"
+    assert broker.place_calls == 2
+
+
+def test_a_buy_priced_from_a_stale_quote_is_not_sent(
+    live: Callable[..., LiveSetup],  # noqa: F811
+    clock: FakeClock,
+) -> None:
+    browser, broker, _ = setup(live)
+    original = broker.quote
+    calls = {"n": 0}
+
+    async def quote(instrument_id: str) -> Any:
+        result = await original(instrument_id)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            clock.advance(5)  # the quote ages past the freshness limit before dispatch
+        return result
+
+    broker.quote = quote  # type: ignore[method-assign]
+    refused = start(browser)
+    assert (refused.status_code, code(refused)) == (403, "RISK_BLOCKED")
+    assert broker.place_calls == 0

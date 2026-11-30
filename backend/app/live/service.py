@@ -418,6 +418,7 @@ class LiveOrderService:
         probe: LiveProbe | None = None,
         exit_probe_id: uuid.UUID | None = None,
         t_start: int | None = None,
+        quote: Quote | None = None,
     ) -> SubmitResult:
         """Submit one order. `probe` makes this the buy leg of a new probe (the
         probe row is stored in the same transaction as the reservation).
@@ -435,7 +436,13 @@ class LiveOrderService:
         # Freshness is checked before the reservation so a stale quote never
         # consumes an arming order. A probe's exit never waits on this gate.
         if exit_probe_id is None:
-            await self._require_fresh_quote(order)
+            if quote is None:
+                await self._require_fresh_quote(order)
+            elif (self._clock() - quote.as_of).total_seconds() > (
+                self._settings.live_quote_max_age_seconds
+            ):
+                # The quote that priced this order went stale while it waited.
+                raise _error(403, "RISK_BLOCKED", "The quote is stale, so the order was not sent.")
 
         row = LiveSubmission(
             id=key,

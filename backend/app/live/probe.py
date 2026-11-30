@@ -165,7 +165,9 @@ class LiveProbeService:
             validity="IOC",
         )
         try:
-            result = await self._orders._submit(user_id, buy_key, order, probe=probe, t_start=t0)
+            result = await self._orders._submit(
+                user_id, buy_key, order, probe=probe, t_start=t0, quote=quote
+            )
         except ApiError as exc:
             # A dispatch-time refusal means this request reserved the probe and nothing
             # was sent. A conflict means another request owns the probe: leave it alone.
@@ -186,7 +188,10 @@ class LiveProbeService:
                 "t2": _us(result.marks[2] - t0),
                 "t3": _us(result.marks[3] - t0),
             }
-            await self._save(key, marks=marks)
+            try:
+                await self._save(key, marks=marks)
+            except Exception:  # timings are optional; the exit must still be supervised
+                logger.exception("live_probe_marks_save_failed", probe_id=str(key))
         task = asyncio.create_task(
             self._run(user_id, key, t0, marks, order, result.submission.state)
         )
@@ -471,20 +476,25 @@ class LiveProbeService:
         """End the probe as exit_failed: engage the kill switch and alert the
         owner. Nothing is retried and nothing is sent."""
         code = code or "EXIT_NOT_DISPATCHED"
-        await self._engage_kill_switch(user_id)  # stop new orders before the state shows failed
+        # Stop new orders before the state shows failed. If the kill switch cannot be
+        # engaged the probe stays active (its reservation held) and engagement is retried.
+        delay = 1.0
+        while not await self._engage_kill_switch(user_id):
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30.0)
         await self._save(probe_id, state="exit_failed", failure_code=code)
         details: dict[str, object] = {"probe_id": str(probe_id), "failure_code": code}
         if quantity is not None:
             details["quantity"] = quantity
         self._alert("PROBE_EXIT_FAILED", details)
 
-    async def _engage_kill_switch(self, user_id: uuid.UUID) -> None:
+    async def _engage_kill_switch(self, user_id: uuid.UUID) -> bool:
         orders = self._orders
         for _ in range(5):
             try:
                 current = await orders.get_kill_switch(user_id)
                 if current.engaged:
-                    return
+                    return True
                 await orders.set_kill_switch(
                     user_id,
                     engaged=True,
@@ -492,7 +502,7 @@ class LiveProbeService:
                     updated_by="system",
                     reason="PROBE_EXIT_FAILED",
                 )
-                return
+                return True
             except ApiError as exc:
                 if exc.code != "REVISION_CONFLICT":
                     break
@@ -500,6 +510,7 @@ class LiveProbeService:
                 break
         logger.error("live_probe_kill_switch_failed", user_id=str(user_id))
         self._alert("KILL_SWITCH_ENGAGE_FAILED", {"user_id": str(user_id)})
+        return False
 
     # --- startup ------------------------------------------------------------------------
     async def recover(self) -> int:

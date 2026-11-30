@@ -6,9 +6,10 @@ import { getTrustedClientIp } from "@/lib/auth/ingress";
 import { authCookieHeader, sessionCookie } from "@/lib/auth/upstream";
 
 type Endpoint = {
-  methods: readonly ("GET" | "POST" | "PUT")[];
+  methods: readonly ("GET" | "POST" | "PUT" | "DELETE")[];
   account: boolean;
   queryKeys?: readonly string[];
+  requiresIdempotencyKey?: true;
 };
 
 const endpoints = new Map<string, Endpoint>([
@@ -20,6 +21,9 @@ const endpoints = new Map<string, Endpoint>([
   ["broker-connections/authorizations/callback", { methods: ["POST"], account: true }],
   ["settings/trade-controls", { methods: ["GET", "PUT"], account: true }],
   ["settings/trade-controls/history", { methods: ["GET"], account: true }],
+  ["live/arming", { methods: ["GET", "PUT", "DELETE"], account: true }],
+  ["live/latency-probes", { methods: ["POST"], account: true, requiresIdempotencyKey: true }],
+  ["live/kill-switch", { methods: ["GET", "PUT"], account: true }],
   ["strategies/preview", { methods: ["GET"], account: true }],
   ["strategies/preview/commands", { methods: ["POST"], account: true }],
   ["backtests/preview", { methods: ["GET"], account: true }],
@@ -52,6 +56,9 @@ function matchEndpoint(segments: string[]): { path: string; endpoint: Endpoint }
   }
   if (segments.length === 3 && area === "broker-connections" && uuid.test(collection) && (id === "actions" || id === "portfolio")) {
     return { path: `broker-connections/${collection}/${id}`, endpoint: { methods: [id === "actions" ? "POST" : "GET"], account: true } };
+  }
+  if (segments.length === 3 && area === "live" && collection === "latency-probes" && uuid.test(id)) {
+    return { path: `live/latency-probes/${id}`, endpoint: { methods: ["GET"], account: true } };
   }
   if (segments.some((segment) => segment.includes("/"))) return undefined;
   const path = segments.join("/");
@@ -91,15 +98,25 @@ async function proxy(request: NextRequest, context: Context) {
       const origin = request.headers.get("origin");
       const csrf = request.headers.get("x-csrf-token");
       if (origin !== config.publicOrigin || !csrf) return fail(403, "CSRF_FAILED", "The request could not be verified.");
-      if (!jsonMediaType.test(request.headers.get("content-type") ?? "")) {
+      if (endpoint.requiresIdempotencyKey) {
+        const key = request.headers.get("idempotency-key");
+        if (!key || !uuid.test(key)) return fail(400, "INVALID_REQUEST", "Idempotency-Key must be a UUID.");
+        headers.set("Idempotency-Key", key);
+      }
+      const acceptsBody = request.method !== "DELETE";
+      if (acceptsBody && !jsonMediaType.test(request.headers.get("content-type") ?? "")) {
         return fail(415, "UNSUPPORTED_MEDIA_TYPE", "Send an application/json request.");
       }
       const payload = await readBoundedBody(request, maxBodyBytes);
       if (payload === null) return fail(413, "PAYLOAD_TOO_LARGE", "The request is too large.");
       headers.set("Origin", origin);
       headers.set("X-CSRF-Token", csrf);
-      headers.set("Content-Type", "application/json");
-      body = payload;
+      if (acceptsBody) {
+        headers.set("Content-Type", "application/json");
+        body = payload;
+      } else if (payload) {
+        return fail(400, "INVALID_REQUEST", "This request does not accept a body.");
+      }
     }
 
     const upstream = await fetch(`${config.upstream}/api/v1/${path}${search}`, {

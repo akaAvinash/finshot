@@ -652,14 +652,23 @@ def test_a_rejection_arriving_while_a_lookup_marked_the_order_unknown(
     _browser, broker, client = ready(live)
     service = client.app.state.live_orders  # type: ignore[attr-defined]
     owner, key, body = _owner(), uuid.uuid4(), LimitOrderIn(**order())
-    broker.place_delay_seconds = 0.4
     broker.script_place("reject")
+    in_flight, release = asyncio.Event(), asyncio.Event()
+    original_place = broker.place
+
+    async def held_place(placed: Any) -> Any:
+        in_flight.set()
+        await release.wait()  # hold placement until the lookup has run
+        return await original_place(placed)
+
+    broker.place = held_place  # type: ignore[method-assign]
 
     async def scenario() -> tuple[Any, Any, Any]:
         first = asyncio.create_task(service.submit(owner, key, body))
-        await asyncio.sleep(0.15)  # placement is in flight
+        await asyncio.wait_for(in_flight.wait(), 10)  # placement is in flight
         clock.advance(31)  # past the pending grace period
         lookup = await service.get_submission(owner, key)
+        release.set()
         result = await first
         replay = await service.submit(owner, key, body)
         return lookup, result, replay

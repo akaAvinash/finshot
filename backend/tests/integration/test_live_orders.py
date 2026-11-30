@@ -650,14 +650,37 @@ def test_arming_ending_during_the_kill_switch_read_blocks_dispatch(
             clock.advance(61)  # arming ends while the kill switch is being read
         return original_sessions()
 
-    async def check(row: Any) -> None:
+    async def check(row: Any, reserved: Any) -> None:
         armed["on"] = True
-        await original_check(row)
+        await original_check(row, reserved)
 
     service._sessions, service._check_dispatch = sessions, check
     response = submit(browser)
     assert (response.status_code, code(response)) == (403, "OUTSIDE_TRADING_WINDOW")
     assert broker.place_calls == 0
+
+
+def test_an_engage_and_release_after_reservation_voids_the_reservation(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    owner = _owner()
+    original_check = service._check_dispatch
+
+    async def check(row: Any, reserved: Any) -> None:
+        engaged = await service.set_kill_switch(owner, engaged=True, revision=reserved[0])
+        await service.set_kill_switch(owner, engaged=False, revision=engaged.revision)
+        await original_check(row, reserved)
+
+    service._check_dispatch = check
+    response = submit(browser)
+    assert (response.status_code, code(response)) == (403, "LIVE_ORDERS_NOT_ARMED")
+    assert broker.place_calls == 0
+    service._check_dispatch = original_check
+    assert arm(browser, seconds=60).status_code == 200  # a fresh arming can submit again
+    assert submit(browser).status_code == 201
+    assert broker.place_calls == 1
 
 
 def test_an_engage_in_progress_stops_a_dispatch_before_it_commits(
@@ -726,6 +749,37 @@ def test_a_failed_engage_does_not_clear_an_overlapping_engage(
 
     assert client.portal.call(scenario) == 403  # type: ignore[union-attr]
     assert broker.place_calls == 0
+
+
+def test_a_cancelled_engage_caller_still_publishes_the_committed_change(
+    live: Callable[..., LiveSetup],
+) -> None:
+    _browser, _broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    owner = _owner()
+    original = service._set_kill_switch
+    go = asyncio.Event()
+
+    async def slow(*args: Any, **kwargs: Any) -> Any:
+        await go.wait()
+        return await original(*args, **kwargs)
+
+    service._set_kill_switch = slow
+
+    async def scenario() -> tuple[bool, bool]:
+        caller = asyncio.create_task(service.set_kill_switch(owner, engaged=True, revision=0))
+        await asyncio.sleep(0.05)
+        caller.cancel()  # the request is cancelled while the engage is in flight
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        go.set()
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if owner in service._engaged:
+                break
+        return owner in service._engaged, not service._engaging
+
+    assert client.portal.call(scenario) == (True, True)  # type: ignore[union-attr]
 
 
 def test_a_slow_release_cannot_undo_a_newer_engage(
@@ -985,9 +1039,9 @@ def test_a_kill_switch_engaged_after_reservation_stops_dispatch(
     owner = _owner()
     original = service._check_dispatch
 
-    async def engage_then_check(row: Any) -> None:
+    async def engage_then_check(row: Any, reserved: Any) -> None:
         await service.set_kill_switch(owner, engaged=True, revision=0)
-        await original(row)
+        await original(row, reserved)
 
     service._check_dispatch = engage_then_check
     key = str(uuid.uuid4())

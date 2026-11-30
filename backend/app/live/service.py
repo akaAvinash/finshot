@@ -223,6 +223,24 @@ class LiveOrderService:
     ) -> KillSwitchOut:
         if engaged:
             self._engaging[user_id] = self._engaging.get(user_id, 0) + 1  # before any await
+        # Run to completion even if the caller is cancelled: once the transaction
+        # commits, the in-process view must be published and the marker cleared.
+        task = asyncio.ensure_future(
+            self._apply_kill_switch(
+                user_id, engaged=engaged, revision=revision, updated_by=updated_by, reason=reason
+            )
+        )
+        return await asyncio.shield(task)
+
+    async def _apply_kill_switch(
+        self,
+        user_id: uuid.UUID,
+        *,
+        engaged: bool,
+        revision: int,
+        updated_by: str,
+        reason: str | None,
+    ) -> KillSwitchOut:
         try:
             out = await self._set_kill_switch(
                 user_id,
@@ -231,6 +249,14 @@ class LiveOrderService:
                 updated_by=updated_by,
                 reason=reason,
             )
+            # Apply in database revision order: a slower earlier call must not undo a newer one.
+            if out.revision >= self._kill_rev.get(user_id, -1):
+                self._kill_rev[user_id] = out.revision
+                if out.engaged:
+                    self._engaged.add(user_id)
+                else:
+                    self._engaged.discard(user_id)
+            return out
         finally:
             if engaged:
                 left = self._engaging[user_id] - 1
@@ -238,14 +264,6 @@ class LiveOrderService:
                     self._engaging[user_id] = left
                 else:
                     del self._engaging[user_id]
-        # Apply in database revision order: a slower earlier call must not undo a newer one.
-        if out.revision >= self._kill_rev.get(user_id, -1):
-            self._kill_rev[user_id] = out.revision
-            if out.engaged:
-                self._engaged.add(user_id)
-            else:
-                self._engaged.discard(user_id)
-        return out
 
     async def _set_kill_switch(
         self,
@@ -394,7 +412,7 @@ class LiveOrderService:
         )
         try:
             async with self._sessions() as db, db.begin():
-                await self._reserve(db, user_id, order, row, now)
+                reserved = await self._reserve(db, user_id, order, row, now)
         except (IntegrityError, _AlreadyReserved):
             async with self._sessions() as db:
                 existing = await db.get(LiveSubmission, key)
@@ -402,7 +420,7 @@ class LiveOrderService:
                 raise
             return await self._replay(existing, user_id, digest)
 
-        await self._check_dispatch(row)
+        await self._check_dispatch(row, reserved)
 
         t_send = time.perf_counter_ns()
         outcome: str
@@ -442,19 +460,32 @@ class LiveOrderService:
             broker_ms=(t_reply - t_send) / 1e6,
         )
 
-    async def _check_dispatch(self, row: LiveSubmission) -> None:
+    async def _check_dispatch(self, row: LiveSubmission, reserved: tuple[int, datetime]) -> None:
         """Recheck authorization immediately before the broker call.
 
         The reservation can have waited on a lock or the quote, and a kill switch
         can engage after it committed. Either way the order is stored as rejected
         (never sent); its arming allowance is not returned."""
+        reserved_revision, reserved_armed_at = reserved
         async with self._sessions() as db:
             kill = await db.get(LiveKillSwitch, row.user_id)
+            arming = await db.get(LiveArming, row.user_id)
         if kill is not None and kill.engaged:
             await self._record_outcome(row.id, "rejected", None, code="KILL_SWITCH_ENGAGED")
             raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
+        # The kill switch changed (engaged then released) or the arming that authorized
+        # this reservation ended or was replaced: the reservation is void.
+        if (kill.revision if kill is not None else 0) != reserved_revision or (
+            arming is None or not arming.active or arming.armed_at != reserved_armed_at
+        ):
+            await self._record_outcome(row.id, "rejected", None, code="RISK_BLOCKED")
+            raise _error(403, "LIVE_ORDERS_NOT_ARMED", "Arming ended before the order was sent.")
         # Last checks, after every await here, with no await before place() starts.
-        if row.user_id in self._engaged or self._engaging.get(row.user_id):
+        # A committed release newer than the local publication supersedes a stale local engage.
+        db_is_newer = (kill.revision if kill is not None else 0) > self._kill_rev.get(
+            row.user_id, -1
+        )
+        if self._engaging.get(row.user_id) or (row.user_id in self._engaged and not db_is_newer):
             await self._record_outcome(row.id, "rejected", None, code="KILL_SWITCH_ENGAGED")
             raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
         if self._clock() >= row.dispatch_deadline:
@@ -483,7 +514,7 @@ class LiveOrderService:
         order: LimitOrderIn,
         row: LiveSubmission,
         now: datetime,
-    ) -> None:
+    ) -> tuple[int, datetime]:
         settings = self._settings
         await self._lock_account(db, user_id)
         if await db.get(LiveSubmission, row.id) is not None:
@@ -533,6 +564,7 @@ class LiveOrderService:
             validity=order.validity,
         )
         await db.flush()
+        return (kill.revision if kill is not None else 0, arming.armed_at)
 
     async def _record_outcome(
         self,

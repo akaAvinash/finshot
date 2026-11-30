@@ -628,8 +628,9 @@ paths:
 
         **Access.** The session must belong to the account configured as the
         market owner, with its authenticator set up, as for the market stream.
-        Tester sessions, other accounts and sessions pending authenticator
-        setup are denied. The route answers `404` unless the owner market feed
+        Other accounts and sessions pending authenticator setup answer
+        `403 MARKET_OWNER_FORBIDDEN`; a tester session answers
+        `403 TESTER_ACCESS_DENIED`. The route answers `404` unless the owner market feed
         is enabled.
 
         **Batch.** `instrumentIds` holds 1 to 100 distinct ids, comma
@@ -4849,6 +4850,7 @@ components:
             - INVALID_REQUEST
             - UNAUTHENTICATED
             - MARKET_OWNER_FORBIDDEN
+            - TESTER_ACCESS_DENIED
             - NOT_FOUND
             - MARKET_DATA_UNAVAILABLE
         message:
@@ -6622,7 +6624,11 @@ components:
           schema:
             $ref: '#/components/schemas/OwnerMarketError'
     OwnerMarketForbidden:
-      description: Not the market owner, a tester session, or authenticator setup is pending.
+      description: >
+        `MARKET_OWNER_FORBIDDEN` when the account is not the market owner or its
+        authenticator setup is pending. A tester session gets
+        `TESTER_ACCESS_DENIED` instead, as for every operation outside
+        `x-tester-allowed-operations`.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/XRequestId'
@@ -7842,7 +7848,7 @@ components:
         including any added later, answers this way. The 403 error schema of
         every operation that needs a session lists `TESTER_ACCESS_DENIED` in
         its `code` values (`AuthError`, `BrokerError`, `BrokerConnectionError`,
-        `TradeControlsError`, `SettingsError` and `AlertDeliveryError`; the
+        `TradeControlsError`, `SettingsError`, `AlertDeliveryError` and `OwnerMarketError`; the
         alert operations that use `AlertError` are all on the allowlist), so the denial is a declared body for each
         operation outside the allowlist.
       headers:

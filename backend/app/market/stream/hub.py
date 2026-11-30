@@ -10,18 +10,24 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import Literal, Protocol
 
 import structlog
 
-from app.market.stream.source import Subscriptions, TickSource
+from app.market.stream.source import BrokerAuthError, Subscriptions, TickSource
 from app.market.stream.ticks import FeedState, Tick, market_hours
 
 logger = structlog.get_logger(__name__)
 
 Clock = Callable[[], datetime]
+StatusReason = Literal["brokerSessionEnded"]
+
+
+class Listener(Protocol):
+    def offer(self, tick: Tick) -> None: ...
 
 
 class Subscriber:
@@ -37,6 +43,29 @@ class Subscriber:
             self.queue.put_nowait(tick)
         except asyncio.QueueFull:
             self.overflowed.set()
+
+
+class QuoteSubscriber:
+    """One quotes-stream connection watching many instruments. It holds only
+    the newest tick per instrument until the connection takes them, so a
+    burst across many instruments coalesces instead of overflowing; a client
+    that stops reading is caught by the connection's send deadline."""
+
+    def __init__(self, instrument_ids: Iterable[str]) -> None:
+        self.instrument_ids = frozenset(instrument_ids)
+        self.pending: dict[str, Tick] = {}
+        self.ready = asyncio.Event()
+
+    def offer(self, tick: Tick) -> None:
+        held = self.pending.get(tick.instrument_id)
+        if held is None or tick.exchange_time >= held.exchange_time:
+            self.pending[tick.instrument_id] = tick
+            self.ready.set()
+
+    def take(self) -> dict[str, Tick]:
+        ticks, self.pending = self.pending, {}
+        self.ready.clear()
+        return ticks
 
 
 class MarketStreamHub:
@@ -55,7 +84,9 @@ class MarketStreamHub:
         self._stale_after = stale_after_seconds
         self._max_backoff = max_backoff_seconds
         self._wanted = Subscriptions()
-        self._subscribers: dict[str, set[Subscriber]] = {}
+        self._subscribers: dict[str, set[Listener]] = {}
+        self._listeners: set[Listener] = set()
+        self._broker_auth_failed = False
         self._latest: dict[str, Tick] = {}
         self._tick_events: dict[str, asyncio.Event] = {}
         self._connected = False
@@ -85,6 +116,9 @@ class MarketStreamHub:
                 logger.warning("market_stream_upstream_ended")
             except asyncio.CancelledError:
                 raise
+            except BrokerAuthError:
+                self.note_broker_auth_failed()
+                logger.warning("market_stream_broker_auth_refused")
             except Exception as exc:
                 # Type only: provider errors can carry URLs with credentials.
                 logger.warning("market_stream_upstream_failed", error_type=type(exc).__name__)
@@ -99,7 +133,15 @@ class MarketStreamHub:
 
     def _heartbeat(self) -> None:
         self._connected = True
+        self._broker_auth_failed = False
         self._last_message = self._clock()
+
+    def note_broker_auth_failed(self) -> None:
+        """The broker refused the market data authorization (from the
+        upstream loop or a snapshot read). Cleared by the next upstream
+        message, which only a working authorization produces."""
+        self._broker_auth_failed = True
+        self._connected = False
 
     def _emit(self, tick: Tick) -> None:
         self._heartbeat()
@@ -127,6 +169,13 @@ class MarketStreamHub:
             return "stale"
         return "live"
 
+    def status(self) -> tuple[FeedState, StatusReason | None]:
+        """The feed state, and why it is unavailable when that is known."""
+        state = self.state()
+        if state == "unavailable" and self._broker_auth_failed:
+            return state, "brokerSessionEnded"
+        return state, None
+
     def now(self) -> datetime:
         return self._clock()
 
@@ -135,24 +184,48 @@ class MarketStreamHub:
 
     @property
     def connection_count(self) -> int:
-        return sum(len(group) for group in self._subscribers.values())
+        """Open connections: a quotes connection counts once, whatever the
+        number of instruments it watches."""
+        return len(self._listeners)
 
     @asynccontextmanager
     async def subscribe(self, instrument_id: str) -> AsyncIterator[Subscriber]:
         subscriber = Subscriber(instrument_id, self._queue_size)
-        group = self._subscribers.setdefault(instrument_id, set())
-        group.add(subscriber)
+        async with self._registered(subscriber, (instrument_id,)):
+            yield subscriber
+
+    @asynccontextmanager
+    async def subscribe_quotes(
+        self, instrument_ids: Iterable[str]
+    ) -> AsyncIterator[QuoteSubscriber]:
+        subscriber = QuoteSubscriber(instrument_ids)
+        async with self._registered(subscriber, subscriber.instrument_ids):
+            yield subscriber
+
+    @asynccontextmanager
+    async def _registered(
+        self, listener: Listener, instrument_ids: Iterable[str]
+    ) -> AsyncIterator[None]:
+        ids = tuple(instrument_ids)
+        self._listeners.add(listener)
+        for instrument_id in ids:
+            self._subscribers.setdefault(instrument_id, set()).add(listener)
         self._wanted.set(set(self._subscribers))
         try:
-            yield subscriber
+            yield
         finally:
-            group.discard(subscriber)
-            if not group:
-                del self._subscribers[instrument_id]
-                self._tick_events.pop(instrument_id, None)
-                # A later subscriber must wait for a fresh tick, not get one
-                # left over from before.
-                self._latest.pop(instrument_id, None)
+            self._listeners.discard(listener)
+            for instrument_id in ids:
+                group = self._subscribers.get(instrument_id)
+                if group is None:
+                    continue
+                group.discard(listener)
+                if not group:
+                    del self._subscribers[instrument_id]
+                    self._tick_events.pop(instrument_id, None)
+                    # A later subscriber must wait for a fresh tick, not get
+                    # one left over from before.
+                    self._latest.pop(instrument_id, None)
             self._wanted.set(set(self._subscribers))
 
     async def wait_for_tick(self, instrument_id: str, *, wait_seconds: float) -> Tick | None:

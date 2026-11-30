@@ -30,6 +30,7 @@ import httpx
 import structlog
 from pydantic import SecretStr, ValidationError
 from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidStatus
 
 from app.market.owner import (
     CatalogEntry,
@@ -39,7 +40,12 @@ from app.market.owner import (
     search_catalog,
 )
 from app.market.schemas import Instrument, MarketCandle, OwnerQuote, OwnerQuotes, Timeframe
-from app.market.stream.source import HISTORY_SESSIONS, SourceUnavailableError, Subscriptions
+from app.market.stream.source import (
+    HISTORY_SESSIONS,
+    BrokerAuthError,
+    SourceUnavailableError,
+    Subscriptions,
+)
 from app.market.stream.ticks import IST, Tick, session_day, session_open
 
 logger = structlog.get_logger(__name__)
@@ -47,6 +53,7 @@ logger = structlog.get_logger(__name__)
 API_ROOT = "https://api.kite.trade"
 QUOTE_INTERVAL_SECONDS = 1.05
 TICKER_URL = "wss://ws.kite.trade"
+_AUTH_REFUSED = 403
 
 # Catalog instrument -> Kite NSE tradingsymbol. Instrument tokens are looked
 # up from Kite's instrument list once a day, never hard-coded.
@@ -249,7 +256,7 @@ class KiteTickSource:
         except OSError as exc:
             raise SourceUnavailableError("access token file unreadable") from exc
         if not token:
-            raise SourceUnavailableError("access token file empty")
+            raise BrokerAuthError("access token file empty")
         return token
 
     def _headers(self) -> dict[str, str]:
@@ -279,6 +286,9 @@ class KiteTickSource:
                 raise SourceUnavailableError(type(exc).__name__) from exc
         if response.status_code != 200:
             logger.warning("kite_http_error", status=response.status_code, path=path.split("/")[1])
+            if response.status_code == _AUTH_REFUSED:
+                # Kite answers 403 (TokenException) for an ended or revoked token.
+                raise BrokerAuthError("kite http 403")
             raise SourceUnavailableError(f"kite http {response.status_code}")
         return response
 
@@ -406,7 +416,15 @@ class KiteTickSource:
         await self._resolve_tokens()
         key = self._api_key.get_secret_value()
         url = f"{TICKER_URL}?api_key={key}&access_token={self._access_token()}"
-        async with connect(url, open_timeout=10, max_size=2**20) as ws:
+        try:
+            ws = await connect(url, open_timeout=10, max_size=2**20)
+        except InvalidStatus as exc:
+            # The ticker refuses the handshake with 403 for a bad token. The
+            # exception carries the URL with the token: never log it.
+            if exc.response.status_code == _AUTH_REFUSED:
+                raise BrokerAuthError("kite ticker 403") from None
+            raise SourceUnavailableError(f"kite ticker {exc.response.status_code}") from None
+        async with ws:
             subscribed: set[int] = set()
 
             async def sync() -> None:

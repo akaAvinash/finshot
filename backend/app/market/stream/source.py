@@ -44,6 +44,12 @@ class SourceUnavailableError(Exception):
     """The upstream cannot serve data right now (auth, network, limits)."""
 
 
+class BrokerAuthError(SourceUnavailableError):
+    """The broker refused, or there is no, market data authorization (for
+    Kite, the daily access token is missing, ended or revoked). It lasts
+    until the owner reconnects the broker, unlike a passing outage."""
+
+
 class Subscriptions:
     """The instruments the hub wants. A source watches `changed` to add or
     drop instruments on a live connection."""

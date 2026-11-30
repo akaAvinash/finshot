@@ -691,6 +691,43 @@ def test_an_engage_in_progress_stops_a_dispatch_before_it_commits(
     assert broker.place_calls == 0
 
 
+def test_a_failed_engage_does_not_clear_an_overlapping_engage(
+    live: Callable[..., LiveSetup],
+) -> None:
+    _browser, broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    owner, body = _owner(), LimitOrderIn(**order())
+    original = service._set_kill_switch
+    release = asyncio.Event()
+    calls = {"n": 0}
+
+    async def engage(*args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("second engage fails")  # fails while the first is in progress
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    service._set_kill_switch = engage
+
+    async def scenario() -> int:
+        first = asyncio.create_task(service.set_kill_switch(owner, engaged=True, revision=0))
+        await asyncio.sleep(0)  # the first engage is now in progress
+        with pytest.raises(RuntimeError):
+            await service.set_kill_switch(owner, engaged=True, revision=0)
+        try:
+            await service.submit(owner, uuid.uuid4(), body)
+            status = 0
+        except Exception as exc:
+            status = getattr(exc, "status_code", -1)
+        release.set()
+        await first
+        return status
+
+    assert client.portal.call(scenario) == 403  # type: ignore[union-attr]
+    assert broker.place_calls == 0
+
+
 def test_a_late_definitive_rejection_settles_an_unknown_order(
     live: Callable[..., LiveSetup],
 ) -> None:

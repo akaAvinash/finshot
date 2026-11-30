@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
+from app.live.broker import BrokerOrder, BrokerRejected
 from app.live.schemas import LimitOrderIn
 from app.live.simulated import SimulatedBroker
 from app.main import create_app
@@ -652,6 +653,22 @@ def test_lookup_stays_available_when_new_orders_are_disabled(
 def test_simulated_order_ids_do_not_repeat_across_brokers(clock: FakeClock) -> None:
     first, second = SimulatedBroker(clock), SimulatedBroker(clock)
     assert first._run_id != second._run_id
+
+    async def scenario() -> None:
+        def order(tag: str) -> BrokerOrder:
+            return BrokerOrder(tag, "NSE:SBIN", "BUY", 1, 10000, "MIS", "IOC")
+
+        old = (await first.place(order("FSOLD"))).broker_order_id
+        new = (await second.place(order("FSNEW"))).broker_order_id
+        assert old != new
+        assert await second.order_state(old) is None  # an old id never reads a new order
+        with pytest.raises(BrokerRejected):
+            await second.cancel(old)
+        assert (
+            await second.order_state(new) is not None
+        )  # and cancelling it left the new order alone
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("newer_state", ["requested", "confirmed"])

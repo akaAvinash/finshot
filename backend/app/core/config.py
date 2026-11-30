@@ -34,6 +34,13 @@ def _split_csv(value: object) -> object:
     return value
 
 
+# Hard ceilings for the first real-order phase. Raising them is a code change
+# that needs its own review, not an environment variable.
+KITE_MAX_QUANTITY = 5
+KITE_MAX_ORDER_VALUE_PAISE = 200_000
+KITE_MAX_ORDERS_PER_DAY = 10
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -268,12 +275,17 @@ class Settings(BaseSettings):
     # --- Live orders (contracts/live-orders.openapi.yaml 0.2.0-draft) --------
     # Off by default: the order routes answer 503 LIVE_ORDERS_UNAVAILABLE.
     # `simulated` is a fake broker that never leaves the process (refused in
-    # production); `kite` is not implemented yet and is refused. Only the
+    # production); `kite` sends real orders to Zerodha and also needs
+    # LIVE_KITE_ORDERS_ACKNOWLEDGED=true and tight caps. Only the
     # account whose user id is LIVE_ORDERS_OWNER_USER_ID may use the routes.
     # The limits are server configuration, never request fields.
     live_orders_enabled: bool = False
     live_broker: Literal["simulated", "kite"] = "simulated"
     live_orders_owner_user_id: uuid.UUID | None = None
+    # A second switch, separate from LIVE_ORDERS_ENABLED, that the Kite broker
+    # needs before the app will start with real orders possible.
+    live_kite_orders_acknowledged: bool = False
+    live_kite_user_id: str | None = None  # the Kite user id the token must belong to
     live_max_quantity: int = Field(default=1, ge=1, le=1000)
     live_max_order_value_paise: int = Field(default=50_000, ge=100, le=100_000_000)
     live_max_orders_per_day: int = Field(default=4, ge=1, le=100)
@@ -421,12 +433,41 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _enforce_live_order_rules(self) -> Self:
+        if self.live_broker == "kite":
+            missing = [
+                name
+                for name, value in (
+                    ("KITE_API_KEY", self.kite_api_key),
+                    ("KITE_ACCESS_TOKEN_FILE", self.kite_access_token_file),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(f"LIVE_BROKER=kite needs {', '.join(missing)}")
         if not self.live_orders_enabled:
             return self
         if self.live_orders_owner_user_id is None:
             raise ValueError("LIVE_ORDERS_ENABLED=true needs LIVE_ORDERS_OWNER_USER_ID")
         if self.live_broker == "kite":
-            raise ValueError("LIVE_BROKER=kite is not implemented yet")
+            if not (self.live_kite_user_id or "").strip():
+                raise ValueError(
+                    "LIVE_BROKER=kite with LIVE_ORDERS_ENABLED=true needs LIVE_KITE_USER_ID"
+                )
+            if not self.live_kite_orders_acknowledged:
+                raise ValueError(
+                    "LIVE_BROKER=kite with LIVE_ORDERS_ENABLED=true sends real orders; "
+                    "set LIVE_KITE_ORDERS_ACKNOWLEDGED=true to confirm"
+                )
+            if self.live_max_quantity > KITE_MAX_QUANTITY:
+                raise ValueError(f"LIVE_MAX_QUANTITY above {KITE_MAX_QUANTITY} is refused for kite")
+            if self.live_max_order_value_paise > KITE_MAX_ORDER_VALUE_PAISE:
+                raise ValueError("LIVE_MAX_ORDER_VALUE_PAISE above Rs 2,000 is refused for kite")
+            if self.live_max_orders_per_day > KITE_MAX_ORDERS_PER_DAY:
+                raise ValueError(
+                    f"LIVE_MAX_ORDERS_PER_DAY above {KITE_MAX_ORDERS_PER_DAY} is refused for kite"
+                )
+            if any(not item.startswith("NSE:") for item in self.live_allowed_instruments):
+                raise ValueError("kite live orders allow NSE instruments only")
         if self.live_broker == "simulated" and self.app_env == Environment.PRODUCTION:
             raise ValueError("the simulated live broker is not allowed in production")
         if not self.live_allowed_instruments:

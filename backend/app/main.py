@@ -179,6 +179,9 @@ def create_app(
             clock=clock,
         )
         app.state.live_probes = LiveProbeService(app.state.live_orders)
+        warm = getattr(app.state.live_orders._broker, "start_keep_warm", None)
+        if settings.live_orders_enabled and warm is not None:
+            warm()  # keep one TLS connection to Kite open so an order never pays a handshake
         if settings.live_orders_enabled:
             # A restart ends every in-flight probe: its position may be open.
             try:
@@ -263,6 +266,9 @@ def create_app(
                 with contextlib.suppress(asyncio.CancelledError):
                     await worker
             await app.state.live_probes.shutdown()  # before the database closes
+            broker_close = getattr(app.state.live_orders._broker, "aclose", None)
+            if broker_close is not None:
+                await broker_close()
             await app.state.redis.aclose()
             await app.state.db_engine.dispose()
             logger.info("shutdown")
@@ -353,9 +359,20 @@ def create_app(
 
 
 def _build_live_broker(settings: Settings, clock: Clock) -> OrderBroker:
-    """Only the simulated broker exists today (the settings refuse `kite`).
-    Its quotes are fake: Rs 100.00 bid and Rs 100.05 ask for each instrument
-    allowed for live orders."""
+    """The simulated broker (fake quotes: Rs 100.00 bid and Rs 100.05 ask for each
+    allowed instrument), or the real Kite order broker when LIVE_BROKER=kite. The
+    settings only allow kite with its acknowledgement flag and tight caps."""
+    if settings.live_broker == "kite":
+        from app.live.kite import KiteOrderBroker
+
+        if not (settings.kite_api_key and settings.kite_access_token_file):  # pragma: no cover
+            raise RuntimeError("Kite credentials are not configured")  # settings validate this
+        return KiteOrderBroker(
+            api_key=settings.kite_api_key.get_secret_value(),
+            token_file=settings.kite_access_token_file,
+            clock=clock,
+            expected_user_id=(settings.live_kite_user_id or "").strip() or None,
+        )
     broker = SimulatedBroker(clock)
     for instrument_id in settings.live_allowed_instruments:
         broker.set_quote(instrument_id, 10_000, 10_005)

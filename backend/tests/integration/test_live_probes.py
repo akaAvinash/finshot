@@ -13,6 +13,7 @@ import pytest
 
 from app.core.errors import ApiError
 from app.live import probe as probe_module
+from app.live.schemas import LatencyProbeIn
 from tests.integration.conftest import DB_URL
 from tests.integration.test_live_orders import (
     ASK,
@@ -818,6 +819,39 @@ def test_a_failed_outcome_write_and_lookup_still_end_the_probe_through_retried_r
     assert kill_state(browser)["engaged"] is True
 
 
+def test_a_worker_whose_cleanup_also_fails_hands_the_probe_to_background_recovery(
+    live: Callable[..., LiveSetup],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(probe_module.asyncio, "sleep", _fast_sleep)
+    browser, broker, client = setup(live)
+    _, probes, _ = hooked(client)
+    real_cleanup = probes._fail_if_active
+    cleanup_calls: list[int] = []
+
+    async def broken_flow(*_args: Any, **_kw: Any) -> None:
+        raise RuntimeError("database unavailable")
+
+    async def flaky_cleanup(*args: Any, **kw: Any) -> Any:
+        cleanup_calls.append(1)
+        if len(cleanup_calls) == 1:
+            raise RuntimeError("database unavailable")
+        return await real_cleanup(*args, **kw)
+
+    probes._flow = broken_flow
+    probes._fail_if_active = flaky_cleanup
+    _gate(client)
+    probe_id = start(browser).json()["probeId"]
+    for _ in range(100):
+        got = browser.get(f"{PROBES}/{probe_id}").json()
+        if got["state"] == "exit_failed":
+            break
+        time.sleep(0.05)
+    assert got["state"] == "exit_failed"  # ended by recovery, not by the next restart
+    assert kill_state(browser)["engaged"] is True
+    assert broker.place_calls == 1  # recovery never sends anything
+
+
 def test_ordinary_entries_are_blocked_while_probe_recovery_is_pending(
     live: Callable[..., LiveSetup],  # noqa: F811
 ) -> None:
@@ -1033,3 +1067,102 @@ def test_startup_recovery_does_not_block_when_the_kill_switch_cannot_be_engaged(
     with pytest.raises(RuntimeError):  # raised, not looped: startup then retries in background
         client.portal.call(probes.recover)  # type: ignore[union-attr]
     assert browser.get(f"{PROBES}/{probe_id}").json()["state"] == "holding"
+
+
+def test_a_cancelled_start_request_still_ends_with_a_supervised_probe(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    """A client that disconnects while the buy is being submitted cancels the request,
+    but the probe must still be supervised through to its exit."""
+    browser, broker, client = setup(live)
+    _, probes, _ = hooked(client)
+    real_submit = probes._orders._submit
+    entered: list[asyncio.Event] = []
+    release: list[asyncio.Event] = []
+
+    async def slow(*args: Any, **kw: Any) -> Any:
+        entered[0].set()
+        await release[0].wait()
+        return await real_submit(*args, **kw)
+
+    probes._orders._submit = slow
+    key = uuid.uuid4()
+    owner = _owner()
+
+    async def scenario() -> None:
+        entered.append(asyncio.Event())
+        release.append(asyncio.Event())
+        request = asyncio.create_task(
+            probes.start(
+                owner,
+                key,
+                LatencyProbeIn(
+                    instrument_id=SBIN,
+                    quantity=1,
+                    product="MIS",
+                    max_buy_price_paise=ASK + 50,
+                    hold_seconds=0,
+                ),
+            )
+        )
+        await entered[0].wait()
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        release[0].set()
+
+    client.portal.call(scenario)  # type: ignore[union-attr]
+    for _ in range(200):  # the detached start reserves the probe after the cancel
+        if browser.get(f"{PROBES}/{key}").status_code == 200:
+            break
+        time.sleep(0.05)
+    done = finish(browser, str(key))
+    assert done["state"] == "completed"
+    assert broker.place_calls == 2  # one buy, one sell, nothing left open
+
+
+def test_shutdown_while_a_start_is_in_flight_ends_the_probe(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    """Shutdown cancels a start whose buy was reserved and dispatched but never answered:
+    the probe ends as exit_failed with the kill switch engaged and nothing more is sent."""
+    browser, broker, client = setup(live)
+    _, probes, _ = hooked(client)
+    entered: list[asyncio.Event] = []
+
+    sent: list[int] = []
+
+    async def stuck(*_args: Any, **_kw: Any) -> Any:
+        sent.append(1)
+        entered[0].set()  # the buy is dispatched; its answer never arrives
+        await asyncio.Event().wait()
+
+    broker.place = stuck  # type: ignore[method-assign]
+    key = uuid.uuid4()
+    owner = _owner()
+
+    async def scenario() -> None:
+        entered.append(asyncio.Event())
+        request = asyncio.create_task(
+            probes.start(
+                owner,
+                key,
+                LatencyProbeIn(
+                    instrument_id=SBIN,
+                    quantity=1,
+                    product="MIS",
+                    max_buy_price_paise=ASK + 50,
+                    hold_seconds=0,
+                ),
+            )
+        )
+        await entered[0].wait()
+        await probes.shutdown()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+    client.portal.call(scenario)  # type: ignore[union-attr]
+    rows = db_rows(DB_URL or "", "SELECT state FROM live_probes")
+    assert [r["state"] for r in rows] == ["exit_failed"]
+    assert kill_state(browser)["engaged"] is True
+    assert sent == [1]  # the one buy; cleanup sent nothing more

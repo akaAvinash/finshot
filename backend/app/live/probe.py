@@ -122,6 +122,7 @@ class LiveProbeService:
         self._alert = alert or _default_alert
         self._sleep = sleep
         self._tasks: set[asyncio.Task[None]] = set()
+        self._starts: set[asyncio.Task[ProbeStart]] = set()
         self._running: set[uuid.UUID] = set()  # probes a start or worker here owns
         self._supervised: set[uuid.UUID] = set()  # probes with a worker task here
         self._recovery_pending = False
@@ -147,11 +148,43 @@ class LiveProbeService:
         if key in self._running:
             raise ApiError(409, "IDEMPOTENCY_CONFLICT", "That Idempotency-Key is in use.")
         self._running.add(key)
-        try:
-            return await self._start_claimed(user_id, key, body, digest, quote, t0)
-        finally:
+        # The claimed start runs as its own task, shielded from the request: a client
+        # disconnect after the buy may have gone out must not stop it before the exit
+        # worker is supervised.
+        task = asyncio.create_task(self._guarded_start(user_id, key, body, digest, quote, t0))
+        self._starts.add(task)
+
+        def _finished(done: asyncio.Task[ProbeStart]) -> None:
+            self._starts.discard(done)
             if key not in self._supervised:
                 self._running.discard(key)  # no worker took over the claim
+            if not done.cancelled():
+                done.exception()  # retrieved, so an abandoned failure is not "never retrieved"
+
+        task.add_done_callback(_finished)
+        return await asyncio.shield(task)
+
+    async def _guarded_start(
+        self,
+        user_id: uuid.UUID,
+        key: uuid.UUID,
+        body: LatencyProbeIn,
+        digest: str,
+        quote: Quote,
+        t0: int,
+    ) -> ProbeStart:
+        try:
+            return await self._start_claimed(user_id, key, body, digest, quote, t0)
+        except asyncio.CancelledError:
+            # Only shutdown cancels this task (requests are shielded from it). The buy may
+            # have been sent with no worker yet: one best-effort attempt to end the probe,
+            # as `_run` does; if that fails, startup recovery ends it.
+            if key not in self._supervised:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(
+                        self._fail_if_active(user_id, key, wait_for_kill_switch=False)
+                    )
+            raise
 
     async def _start_claimed(
         self,
@@ -297,7 +330,7 @@ class LiveProbeService:
     async def shutdown(self) -> None:
         """Cancel every running probe task and wait for each to record its end,
         so the database stays open until they have."""
-        tasks = list(self._tasks)
+        tasks = [*self._starts, *self._tasks]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -356,7 +389,15 @@ class LiveProbeService:
             raise
         except Exception:
             logger.exception("live_probe_failed", probe_id=str(probe_id))
-            await self._fail_if_active(user_id, probe_id)
+            try:
+                await self._fail_if_active(user_id, probe_id)
+            except Exception:
+                # The cleanup failed too (typically the database is down), so the worker
+                # is about to end with the probe still active. Recover in the background
+                # until the probe is ended; restart recovery alone would leave an open
+                # position unmanaged until the next boot. Nothing is sent from here.
+                logger.exception("live_probe_cleanup_failed", probe_id=str(probe_id))
+                self.retry_recovery()
 
     async def _fail_if_active(
         self, user_id: uuid.UUID, probe_id: uuid.UUID, *, wait_for_kill_switch: bool = True

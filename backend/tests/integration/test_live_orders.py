@@ -50,6 +50,7 @@ def live(
         signer = Browser(make_app())
         signer.login_ready()
         owner = db_rows(db_url, "SELECT id FROM users LIMIT 1")[0]["id"]
+        factory = overrides.pop("broker_factory", None)
         overrides.setdefault("live_orders_enabled", True)
         overrides.setdefault("live_orders_owner_user_id", owner)
         overrides.setdefault("live_allowed_instruments", [SBIN])
@@ -61,8 +62,9 @@ def live(
             notify_worker_enabled=False,
             **overrides,
         )
-        broker = SimulatedBroker(clock)
-        broker.set_quote(SBIN, BID, ASK)
+        broker = factory(clock) if factory else SimulatedBroker(clock)
+        if not factory:
+            broker.set_quote(SBIN, BID, ASK)
         client = TestClient(
             create_app(settings, otp_provider=provider, clock=clock, live_broker=broker),
             base_url="https://testserver",

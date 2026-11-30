@@ -50,7 +50,7 @@ export default async function LiveTestPage({ searchParams }: { searchParams: Pro
     <div className="mx-auto w-full max-w-3xl space-y-5">
       <header className="space-y-1">
         <h1 className="text-2xl font-semibold">Live order test</h1>
-        <p className="text-sm text-muted-foreground">Runs a live Zerodha latency probe for one share, intraday (MIS), with a 300-second hold.</p>
+        <p className="text-sm text-muted-foreground">Runs a live Zerodha latency probe using MIS with a 300-second hold.</p>
       </header>
       <LiveTest initialArming={controls.arming} initialKillSwitch={controls.killSwitch}
         initialProbe={probeId ? { id: probeId, pendingStart: pendingStart === "1" } : undefined} />

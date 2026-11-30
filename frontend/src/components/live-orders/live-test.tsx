@@ -274,14 +274,14 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbe }: Pro
           event.preventDefault();
           void run(start, "Could not start the probe.");
         }}>
-          <div className="space-y-1">
+          <div className="grid gap-1">
             <Label htmlFor="live-quantity">Quantity</Label>
             <Input id="live-quantity" type="number" min={minProbeQuantity} max={maxProbeQuantity} step={1}
               value={quantityInput} onChange={(event) => setQuantityInput(event.target.value)} inputMode="numeric"
               aria-invalid={!validQuantity} aria-describedby="live-quantity-range" required className="w-24" />
             <span id="live-quantity-range" className="sr-only">Enter a whole number from {minProbeQuantity} to {maxProbeQuantity}.</span>
           </div>
-          <div className="space-y-1">
+          <div className="grid gap-1">
             <Label htmlFor="live-max-price">Maximum buy price (paise)</Label>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <Input id="live-max-price" value={maxPrice} onChange={(event) => setMaxPrice(event.target.value)}

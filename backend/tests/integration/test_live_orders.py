@@ -542,6 +542,32 @@ def _owner() -> uuid.UUID:
     return uuid.UUID(str(db_rows(DB_URL or "", "SELECT id FROM users")[0]["id"]))
 
 
+def test_arm_and_kill_switch_wait_for_the_account_lock(live: Callable[..., LiveSetup]) -> None:
+    """Hold the per-account lock in another transaction: both controls must wait
+    for it, and whichever order they then run in, arming ends up off."""
+    _browser, _broker, client = live()
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    owner = _owner()
+
+    async def scenario() -> tuple[bool, bool, Any]:
+        async with service._sessions() as holder, holder.begin():
+            await service._lock_account(holder, owner)
+            arm_task = asyncio.create_task(
+                service.arm(owner, instrument_id=SBIN, duration_seconds=600, max_orders=2)
+            )
+            kill_task = asyncio.create_task(
+                service.set_kill_switch(owner, engaged=True, revision=0)
+            )
+            await asyncio.sleep(0.5)
+            blocked = (not arm_task.done(), not kill_task.done())
+        await asyncio.gather(arm_task, kill_task, return_exceptions=True)
+        return blocked[0], blocked[1], await service.get_arming(owner)
+
+    arm_blocked, kill_blocked, arming = client.portal.call(scenario)  # type: ignore[union-attr]
+    assert arm_blocked and kill_blocked
+    assert arming.armed is False
+
+
 def test_arming_and_engaging_the_kill_switch_overlap_safely(live: Callable[..., LiveSetup]) -> None:
     _browser, _broker, client = live()
     service = client.app.state.live_orders  # type: ignore[attr-defined]

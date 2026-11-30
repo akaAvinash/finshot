@@ -485,7 +485,15 @@ class LiveOrderService:
         db_is_newer = (kill.revision if kill is not None else 0) > self._kill_rev.get(
             row.user_id, -1
         )
-        if self._engaging.get(row.user_id) or (row.user_id in self._engaged and not db_is_newer):
+        # An engage and release that both finished while the reads above were closing.
+        changed_since_reserved = (
+            self._kill_rev.get(row.user_id, reserved_revision) > reserved_revision
+        )
+        if (
+            changed_since_reserved
+            or self._engaging.get(row.user_id)
+            or (row.user_id in self._engaged and not db_is_newer)
+        ):
             await self._record_outcome(row.id, "rejected", None, code="KILL_SWITCH_ENGAGED")
             raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
         if self._clock() >= row.dispatch_deadline:

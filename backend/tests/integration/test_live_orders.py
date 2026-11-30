@@ -660,6 +660,47 @@ def test_arming_ending_during_the_kill_switch_read_blocks_dispatch(
     assert broker.place_calls == 0
 
 
+def test_an_engage_and_release_while_dispatch_reads_close_voids_the_reservation(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    owner = _owner()
+    original_check, original_sessions = service._check_dispatch, service._sessions
+    state = {"watch": False}
+
+    class Racing:
+        def __init__(self) -> None:
+            self.inner = original_sessions()
+
+        async def __aenter__(self) -> Any:
+            return await self.inner.__aenter__()
+
+        async def __aexit__(self, *exc: Any) -> Any:
+            result = await self.inner.__aexit__(*exc)
+            if state["watch"]:  # the dispatch reads are done; both changes land now
+                state["watch"] = False
+                on = await service.set_kill_switch(owner, engaged=True, revision=0)
+                await service.set_kill_switch(owner, engaged=False, revision=on.revision)
+            return result
+
+    def sessions() -> Any:
+        return Racing()
+
+    async def check(row: Any, reserved: Any) -> None:
+        service._sessions = sessions
+        state["watch"] = True
+        try:
+            await original_check(row, reserved)
+        finally:
+            service._sessions = original_sessions
+
+    service._check_dispatch = check
+    response = submit(browser)
+    assert (response.status_code, code(response)) == (403, "LIVE_KILL_SWITCH_ENGAGED")
+    assert broker.place_calls == 0
+
+
 def test_an_engage_and_release_after_reservation_voids_the_reservation(
     live: Callable[..., LiveSetup],
 ) -> None:

@@ -14,7 +14,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
-from app.live.broker import BrokerOrder, BrokerRejected
+from app.live.broker import BrokerOrder, BrokerRejected, ExchangeState
+from app.live.models import LiveSubmission
 from app.live.schemas import LimitOrderIn
 from app.live.simulated import SimulatedBroker
 from app.main import create_app
@@ -618,6 +619,35 @@ def test_a_late_definitive_rejection_resolves_a_row_marked_unknown(
     assert (row.state, row.rejection_code) == ("rejected", "BROKER_REJECTED")
     again = submit(browser, key=str(key))
     assert (again.status_code, again.json()["state"]) == (200, "rejected")
+
+
+def test_a_stale_exchange_snapshot_cannot_restore_a_cancelled_order(
+    live: Callable[..., LiveSetup], clock: FakeClock
+) -> None:
+    browser, broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    key = resting_order(browser, broker)
+    uid, owner = uuid.UUID(key), _owner()
+
+    async def scenario() -> Any:
+        async with service._sessions() as db:
+            stale = await db.get(LiveSubmission, uid)  # a lookup read this while open
+        assert stale is not None and stale.exchange_status == "open"
+        open_state = ExchangeState(stale.broker_order_id or "", "open", 0, None, clock.now)
+        await service.cancel(owner, uid)  # the cancellation lands meanwhile
+        return await service._apply_state(
+            stale,
+            state="acknowledged",
+            broker_order_id=stale.broker_order_id,
+            exchange=open_state,
+            now=clock.now,
+            expect=("acknowledged",),
+        )
+
+    open_step_up(clock)
+    result = client.portal.call(scenario)  # type: ignore[union-attr]
+    assert result.exchange_status == "cancelled"  # the older reading did not win
+    assert browser.get(f"{ORDERS}/{key}").json()["exchangeStatus"] == "cancelled"
 
 
 def test_a_stale_cancel_claim_does_not_block_a_retry(

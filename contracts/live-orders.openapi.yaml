@@ -424,18 +424,32 @@ paths:
           csrfHeader: []
       description: |
         Runs on the server so browser and tunnel time never enter the order
-        timings. Passes the same gates as submitLiveOrder and needs at least
-        two remaining arming orders. The buy is a limit IOC order at the
-        best ask from a quote no older than 2 seconds, refused with
-        RISK_BLOCKED if that ask is above `maxBuyPricePaise`. Each leg is a
-        normal submission (same reservation, dispatch marker, tag and unknown
-        outcome rules) linked to the probe.
+        timings. The probe start (the buy) passes the same entry gates as
+        submitLiveOrder, and also needs at least two remaining arming orders
+        and enough trading window left for the buy, `holdSeconds` and 60
+        seconds of margin; otherwise it is refused with
+        OUTSIDE_TRADING_WINDOW. Starting the probe reserves both arming
+        orders. The buy is a limit IOC order at the best ask from a quote no
+        older than 2 seconds, refused with RISK_BLOCKED if that ask is above
+        `maxBuyPricePaise`. Each leg is a normal submission (same
+        reservation, dispatch marker, tag and unknown outcome rules) linked
+        to the probe.
 
-        After the buy is complete, the probe waits `holdSeconds`, then sends
-        one limit IOC sell of exactly the filled quantity at the best bid at
-        that moment. The sell has no price floor, so an exit is never blocked
-        by price. A buy that does not fill (IOC cancelled) ends the probe as
-        `not_filled` with nothing to exit. If the sell is not complete within
+        Exit authorization: the sell is authorized by the probe that bought,
+        not by the entry gates. Arming expiry, disarm, an engaged kill
+        switch, the trading window end and the daily order limit never block
+        it, because it only reduces the position the probe opened. It still
+        requires the live orders feature, the owner's broker connection, a
+        sell quantity no larger than the buy's filled quantity, and the
+        same instrument and product. It cannot add exposure.
+
+        When the buy ends with `filledQuantity` above zero (complete, or IOC
+        partly filled then cancelled), the probe waits `holdSeconds`, then
+        sends one limit IOC sell of exactly that filled quantity at the best
+        bid at that moment. The sell has no price floor, so an exit is never
+        blocked by price. Only a buy that ends with zero filled quantity
+        ends the probe as `not_filled` (BUY_NOT_FILLED) with nothing to
+        exit. If the sell is not complete within
         5 seconds of dispatch, or its outcome is unknown, the probe ends as
         `exit_failed`, the server engages the kill switch and alerts the
         owner, and the position is left for manual exit. The probe never
@@ -443,7 +457,9 @@ paths:
         the existing probe.
 
         Timings use a monotonic clock in microseconds. Kite and exchange
-        timestamps are reported as Kite sends them.
+        timestamps are reported as Kite sends them. Order updates can arrive
+        before the placement reply, so open and fill durations are measured
+        from the request-sent mark, which always precedes them.
       parameters:
         - $ref: '#/components/parameters/RequestId'
         - name: Idempotency-Key
@@ -745,16 +761,20 @@ components:
         marks exist. T0 probe received, T1 checks passed and reservation
         committed, T2 buy request sent, T3 buy reply received, T4 buy open,
         T5 buy complete, T6 sell request sent, T7 sell reply received,
-        T8 sell complete. Hold time is excluded from sellTotalUs.
+        T8 sell complete. T2 and T6 are recorded before the request is
+        written, and an order update cannot precede the request that created
+        it, so every duration here is non-negative. Order updates may still
+        arrive before the reply (T4 or T5 before T3). Hold time is excluded
+        from sellTotalUs.
       properties:
         appUs: { type: integer, minimum: 0, description: T2 minus T0. }
         reservationUs: { type: integer, minimum: 0, description: T1 minus T0. }
         buyAckUs: { type: integer, minimum: 0, description: T3 minus T2. }
-        buyOpenUs: { type: integer, minimum: 0, description: T4 minus T3. }
-        buyFillUs: { type: integer, minimum: 0, description: T5 minus T3. }
+        buyOpenUs: { type: integer, minimum: 0, description: T4 minus T2. }
+        buyFillUs: { type: integer, minimum: 0, description: T5 minus T2. }
         buyTotalUs: { type: integer, minimum: 0, description: T5 minus T0. }
         sellAckUs: { type: integer, minimum: 0, description: T7 minus T6. }
-        sellFillUs: { type: integer, minimum: 0, description: T8 minus T7. }
+        sellFillUs: { type: integer, minimum: 0, description: T8 minus T6. }
         sellTotalUs: { type: integer, minimum: 0, description: T8 minus T6. }
         connectionReused:
           type: boolean
@@ -824,6 +844,13 @@ x-verification:
     timing; a buy IOC that does not fill ends not_filled; a sell that does
     not complete in 5 seconds ends exit_failed and engages the switch;
     Server-Timing is present on submission responses that called the broker.
+    Exit authorization: arming expires, the kill switch is engaged, and the
+    trading window ends during the hold, and the sell is still sent; a probe
+    without window room for its hold is refused before the buy. Partial
+    fill: an IOC buy that fills part of its quantity holds and sells exactly
+    the filled quantity; only zero filled ends not_filled. Early update: an
+    order update that arrives before the placement reply still produces
+    non-negative timings measured from T2 and T6.
     Report p50 and p95 of appUs over at least 1,000 mock probes.
   live-pilot: |
     Two separately approved steps, each needing the owner's written approval

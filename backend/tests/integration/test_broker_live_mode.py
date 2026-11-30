@@ -5,6 +5,7 @@ is owner-only with the legacy preview routes switched off."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
@@ -17,6 +18,7 @@ from fastapi.testclient import TestClient
 from app.brokers.adapter import (
     AccountGrant,
     BrokerAuthInvalidError,
+    BrokerMalformedResponseError,
     BrokerUnavailableError,
     ProviderSpec,
 )
@@ -54,6 +56,7 @@ class SwitchableAdapter(FlakyAdapter):
         self.fail_publish = False
         self.token_ok = True
         self.checks = 0
+        self.check_delay = 0.0
 
     def providers(self) -> Sequence[ProviderSpec]:
         if not self.live:
@@ -76,6 +79,8 @@ class SwitchableAdapter(FlakyAdapter):
 
     async def check(self, provider: str, account_ref: str) -> None:
         self.checks += 1
+        if self.check_delay:
+            await asyncio.sleep(self.check_delay)
         if self.live and not self.token_ok:
             raise BrokerAuthInvalidError("the broker ended the token")
 
@@ -293,6 +298,28 @@ def test_a_provider_that_is_down_does_not_expire_the_connection(
     async def down(provider: str, account_ref: str) -> None:
         raise BrokerUnavailableError("down")
 
-    adapter.check = down  # type: ignore[method-assign]
-    clock.advance(61)
-    assert user.get(BASE).json()["connections"][0]["status"] == "connected"
+    async def malformed(provider: str, account_ref: str) -> None:
+        raise BrokerMalformedResponseError("profile without a user id")
+
+    for failing in (down, malformed):
+        adapter.check = failing  # type: ignore[method-assign]
+        clock.advance(61)
+        assert user.get(BASE).json()["connections"][0]["status"] == "connected"
+    assert db_rows(db(), "SELECT kind FROM alerts WHERE kind = 'BROKER_CONNECTION_EXPIRED'") == []
+
+
+def test_concurrent_snapshots_check_the_provider_once(
+    user: Browser, client: TestClient, adapter: SwitchableAdapter, contract: Any
+) -> None:
+    adapter.live = True
+    _live_connect(user, contract, providerId="zerodha")
+    adapter.check_delay = 0.05
+    owner_id = db_rows(db(), "SELECT user_id FROM broker_connections")[0]["user_id"]
+    service = client.app.state.broker_connections  # type: ignore[attr-defined]
+
+    async def three_page_loads() -> None:
+        await asyncio.gather(*(service.snapshot(owner_id) for _ in range(3)))
+
+    before = adapter.checks
+    client.portal.call(three_page_loads)  # type: ignore[union-attr]
+    assert adapter.checks - before == 1

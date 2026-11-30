@@ -283,7 +283,7 @@ class KiteBrokerAdapter:
         # cannot mix another account's sections into this one.
         token = self._token()
         profile = _mapping(await self._request("GET", "/user/profile", token=token))
-        if str(profile.get("user_id")) != account_ref:
+        if _profile_user(profile) != account_ref:
             # The shared token now belongs to another account.
             raise BrokerAuthInvalidError("account mismatch")
         holdings = positions = orders = funds = None
@@ -313,7 +313,7 @@ class KiteBrokerAdapter:
         if provider != "zerodha":
             raise BrokerCapabilityUnsupportedError("unknown provider")
         profile = _mapping(await self._request("GET", "/user/profile", token=self._token()))
-        if str(profile.get("user_id")) != account_ref:
+        if _profile_user(profile) != account_ref:
             raise BrokerAuthInvalidError("account mismatch")
 
     async def authorize(self, provider: BrokerId, now: datetime) -> AccountGrant:
@@ -376,6 +376,15 @@ def _mapping(value: Any) -> Mapping[str, Any]:
     if not isinstance(value, dict):
         raise BrokerMalformedResponseError("bad object")
     return value
+
+
+def _profile_user(profile: Mapping[str, Any]) -> str:
+    """The account id of a profile. A profile without one is malformed, which
+    must not read as another account having signed in."""
+    user = profile.get("user_id")
+    if not isinstance(user, str) or not user:
+        raise BrokerMalformedResponseError("profile without a user id")
+    return user
 
 
 def _items(value: Any) -> list[Mapping[str, Any]]:

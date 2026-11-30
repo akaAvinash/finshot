@@ -162,6 +162,12 @@ class LiveProbeService:
         quote: Quote,
         t0: int,
     ) -> ProbeStart:
+        # The first read happened before the quote wait: another start may have created
+        # (and even finished) this probe since. Replay it rather than reserve again.
+        async with self._sessions() as db:
+            existing = await db.get(LiveProbe, key)
+        if existing is not None:
+            return ProbeStart(self._replay(existing, user_id, digest), 200)
         now = self._clock()
         buy_key = uuid.uuid5(key, "buy")
         probe = LiveProbe(

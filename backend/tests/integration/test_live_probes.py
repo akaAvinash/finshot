@@ -882,6 +882,39 @@ def test_a_second_start_for_a_claimed_key_never_runs_a_second_worker(
     assert "PROBE_EXIT_FAILED" not in alerts.names
 
 
+def test_a_late_start_for_a_finished_probe_replays_it_and_runs_no_worker(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, broker, client = setup(live)
+    orders, probes, alerts = hooked(client)
+    done = run(browser)
+    assert done["state"] == "completed"
+    probe_id = uuid.UUID(done["probeId"])
+
+    async def boom(*_args: Any, **_kw: Any) -> Any:
+        raise RuntimeError("transient")
+
+    orders._submit = boom  # a start that got here late must never reach it
+
+    owner = _owner()
+
+    async def late_start() -> Any:
+        from app.live.schemas import LatencyProbeIn
+
+        body_in = LatencyProbeIn(**body())
+        quote = await orders.fresh_quote(body_in.instrument_id)
+        digest = probe_module._probe_hash(owner, body_in)
+        probes._running.add(probe_id)
+        return await probes._start_claimed(owner, probe_id, body_in, digest, quote, 0)
+
+    result = client.portal.call(late_start)
+    assert result.status_code == 200
+    assert not probes._supervised
+    assert browser.get(f"{PROBES}/{probe_id}").json()["state"] == "completed"
+    assert broker.place_calls == 2
+    assert "PROBE_EXIT_FAILED" not in alerts.names
+
+
 def test_recovery_never_ends_a_probe_whose_start_is_still_in_flight(
     live: Callable[..., LiveSetup],  # noqa: F811
 ) -> None:

@@ -193,6 +193,21 @@ def test_arming_is_one_instrument_and_allowlisted(live: Callable[..., LiveSetup]
     assert (other.status_code, code(other)) == (403, "RISK_BLOCKED")
 
 
+def test_a_wildcard_allowlist_accepts_any_nse_symbol_within_the_caps(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, broker, _ = live(live_allowed_instruments=["NSE:*"])
+    broker.set_quote("NSE:INFY", BID, ASK)  # type: ignore[attr-defined]
+    assert arm(browser, instrument="BSE:INFY").status_code in (400, 404)
+    assert arm(browser, instrument="NSE:INFY").status_code == 200
+    within = submit(browser, order(instrumentId="NSE:INFY"))
+    assert within.status_code in (200, 201, 202), within.text
+    assert broker.place_calls == 1
+    over = submit(browser, order(instrumentId="NSE:INFY", quantity=2))
+    assert (over.status_code, code(over)) == (403, "LIVE_LIMIT_EXCEEDED")
+    assert broker.place_calls == 1  # the cap still applies to a wildcard-allowed symbol
+
+
 def test_disarm_needs_no_step_up_and_is_idempotent(live: Callable[..., LiveSetup]) -> None:
     browser, _, _ = ready(live)
     db_rows(DB_URL or "", "UPDATE sessions SET step_up_until = NULL")

@@ -605,6 +605,20 @@ def test_a_late_definitive_rejection_settles_an_unknown_order(
     assert row.state == "acknowledged"  # an acknowledgement is never overwritten
 
 
+def test_a_late_definitive_rejection_resolves_a_row_marked_unknown(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    broker.script_place("timeout_lost")
+    key = uuid.uuid4()
+    assert submit(browser, key=str(key)).json()["state"] == "unknown"
+    row = client.portal.call(service._record_outcome, key, "rejected", None)  # type: ignore[union-attr]
+    assert (row.state, row.rejection_code) == ("rejected", "BROKER_REJECTED")
+    again = submit(browser, key=str(key))
+    assert (again.status_code, again.json()["state"]) == (200, "rejected")
+
+
 def test_a_stale_cancel_claim_does_not_block_a_retry(
     live: Callable[..., LiveSetup], clock: FakeClock
 ) -> None:

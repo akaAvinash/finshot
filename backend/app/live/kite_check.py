@@ -40,6 +40,19 @@ async def check(settings: Settings, instrument_id: str, repeat: int) -> int:
     )
     failures = 0
     try:
+        try:
+            user_id = await broker.verify_account()
+        except (BrokerRejected, BrokerUnknown) as exc:
+            print(f"account check FAILED: {exc}")
+            return 1
+        expected = (settings.live_kite_user_id or "").strip()
+        if user_id is None:
+            print("account check FAILED: no user id in the profile")
+            return 1
+        print(f"kite user: {user_id}")
+        if expected and user_id != expected:
+            print(f"account check FAILED: LIVE_KITE_USER_ID is {expected}")
+            return 1
         timings: list[float] = []
         for index in range(max(repeat, 1)):
             started = time.perf_counter()

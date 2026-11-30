@@ -371,6 +371,7 @@ def _build_live_broker(settings: Settings, clock: Clock) -> OrderBroker:
             api_key=settings.kite_api_key.get_secret_value(),
             token_file=settings.kite_access_token_file,
             clock=clock,
+            expected_user_id=(settings.live_kite_user_id or "").strip() or None,
         )
     broker = SimulatedBroker(clock)
     for instrument_id in settings.live_allowed_instruments:

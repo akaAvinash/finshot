@@ -285,6 +285,7 @@ class Settings(BaseSettings):
     # A second switch, separate from LIVE_ORDERS_ENABLED, that the Kite broker
     # needs before the app will start with real orders possible.
     live_kite_orders_acknowledged: bool = False
+    live_kite_user_id: str | None = None  # the Kite user id the token must belong to
     live_max_quantity: int = Field(default=1, ge=1, le=1000)
     live_max_order_value_paise: int = Field(default=50_000, ge=100, le=100_000_000)
     live_max_orders_per_day: int = Field(default=4, ge=1, le=100)
@@ -448,6 +449,10 @@ class Settings(BaseSettings):
         if self.live_orders_owner_user_id is None:
             raise ValueError("LIVE_ORDERS_ENABLED=true needs LIVE_ORDERS_OWNER_USER_ID")
         if self.live_broker == "kite":
+            if not (self.live_kite_user_id or "").strip():
+                raise ValueError(
+                    "LIVE_BROKER=kite with LIVE_ORDERS_ENABLED=true needs LIVE_KITE_USER_ID"
+                )
             if not self.live_kite_orders_acknowledged:
                 raise ValueError(
                     "LIVE_BROKER=kite with LIVE_ORDERS_ENABLED=true sends real orders; "

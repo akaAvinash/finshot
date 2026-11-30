@@ -13,6 +13,7 @@ import pytest
 
 from app.core.errors import ApiError
 from app.live import probe as probe_module
+from app.live.schemas import LatencyProbeIn
 from tests.integration.conftest import DB_URL
 from tests.integration.test_live_orders import (
     ASK,
@@ -1066,3 +1067,55 @@ def test_startup_recovery_does_not_block_when_the_kill_switch_cannot_be_engaged(
     with pytest.raises(RuntimeError):  # raised, not looped: startup then retries in background
         client.portal.call(probes.recover)  # type: ignore[union-attr]
     assert browser.get(f"{PROBES}/{probe_id}").json()["state"] == "holding"
+
+
+def test_a_cancelled_start_request_still_ends_with_a_supervised_probe(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    """A client that disconnects while the buy is being submitted cancels the request,
+    but the probe must still be supervised through to its exit."""
+    browser, broker, client = setup(live)
+    _, probes, _ = hooked(client)
+    real_submit = probes._orders._submit
+    entered: list[asyncio.Event] = []
+    release: list[asyncio.Event] = []
+
+    async def slow(*args: Any, **kw: Any) -> Any:
+        entered[0].set()
+        await release[0].wait()
+        return await real_submit(*args, **kw)
+
+    probes._orders._submit = slow
+    key = uuid.uuid4()
+    owner = _owner()
+
+    async def scenario() -> None:
+        entered.append(asyncio.Event())
+        release.append(asyncio.Event())
+        request = asyncio.create_task(
+            probes.start(
+                owner,
+                key,
+                LatencyProbeIn(
+                    instrument_id=SBIN,
+                    quantity=1,
+                    product="MIS",
+                    max_buy_price_paise=ASK + 50,
+                    hold_seconds=0,
+                ),
+            )
+        )
+        await entered[0].wait()
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        release[0].set()
+
+    client.portal.call(scenario)  # type: ignore[union-attr]
+    for _ in range(200):  # the detached start reserves the probe after the cancel
+        if browser.get(f"{PROBES}/{key}").status_code == 200:
+            break
+        time.sleep(0.05)
+    done = finish(browser, str(key))
+    assert done["state"] == "completed"
+    assert broker.place_calls == 2  # one buy, one sell, nothing left open

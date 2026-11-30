@@ -234,6 +234,7 @@ def kite_settings(make_settings: SettingsFactory, **kw: Any) -> Any:
         "kite_api_key": "k",
         "kite_access_token_file": "/run/finshot/kite-token",
         "live_kite_orders_acknowledged": True,
+        "live_kite_user_id": "AB1234",
     }
     values.update(kw)
     return make_settings(**values)
@@ -243,6 +244,11 @@ def test_kite_orders_need_the_separate_acknowledgement(make_settings: SettingsFa
     assert kite_settings(make_settings).live_broker == "kite"
     with pytest.raises(ValidationError, match="ACKNOWLEDGED"):
         kite_settings(make_settings, live_kite_orders_acknowledged=False)
+
+
+def test_live_kite_orders_need_the_expected_kite_user_id(make_settings: SettingsFactory) -> None:
+    with pytest.raises(ValidationError, match="LIVE_KITE_USER_ID"):
+        kite_settings(make_settings, live_kite_user_id=None)
 
 
 def test_kite_needs_credentials_even_with_orders_off(make_settings: SettingsFactory) -> None:
@@ -299,15 +305,77 @@ async def test_the_read_only_check_never_writes(
     assert not fake.orders
 
 
-async def test_a_resting_day_order_can_be_cancelled(kite: tuple[KiteOrderBroker, FakeKite]) -> None:
+async def test_a_resting_order_can_be_cancelled(kite: tuple[KiteOrderBroker, FakeKite]) -> None:
     broker, fake = kite
-    fake.quotes[SBIN] = (400.00, 400.50)
-    placed = await broker.place(order(validity="DAY", limit_price_paise=30_000))
+    placed = await broker.place(order(limit_price_paise=30_000))  # IOC, then made to rest
+    fake.orders[placed.broker_order_id]["status"] = "OPEN"
     state = await broker.order_state(placed.broker_order_id)
     assert state is not None and (state.status, state.filled_quantity) == ("open", 0)
     await broker.cancel(placed.broker_order_id)
     cancelled = await broker.order_state(placed.broker_order_id)
     assert cancelled is not None and cancelled.status == "cancelled"
+
+
+@pytest.mark.parametrize(("product", "validity"), [("CNC", "IOC"), ("MIS", "DAY")])
+async def test_only_mis_ioc_orders_are_sent(
+    kite: tuple[KiteOrderBroker, FakeKite], product: str, validity: str
+) -> None:
+    broker, fake = kite
+    with pytest.raises(BrokerRejected):
+        await broker.place(order(product=product, validity=validity))
+    assert not fake.orders
+
+
+async def _verified_broker(
+    tmp_path: Path, expected: str | None
+) -> tuple[KiteOrderBroker, FakeKite]:
+    clock = FakeClock()
+    fake = FakeKite(clock)
+    fake.quotes[SBIN] = (400.00, 400.50)
+    token = tmp_path / "token"
+    token.write_text("t")
+    broker = KiteOrderBroker(
+        api_key="K",
+        token_file=str(token),
+        clock=clock,
+        transport=fake.transport(),
+        read_interval_seconds=0,
+        quote_interval_seconds=0,
+        expected_user_id=expected,
+    )
+    return broker, fake
+
+
+async def test_orders_need_a_fresh_check_that_the_token_is_the_expected_user(
+    tmp_path: Path,
+) -> None:
+    broker, fake = await _verified_broker(tmp_path, "AB1234")
+    with pytest.raises(BrokerRejected):  # never verified yet
+        await broker.place(order())
+    assert await broker.verify_account() == "AB1234"
+    assert (await broker.place(order())).broker_order_id in fake.orders
+
+
+async def test_a_different_kite_user_blocks_orders(tmp_path: Path) -> None:
+    broker, fake = await _verified_broker(tmp_path, "ZZ9999")
+    assert await broker.verify_account() == "AB1234"
+    with pytest.raises(BrokerRejected):
+        await broker.place(order())
+    assert not fake.orders
+
+
+async def test_a_stale_account_check_blocks_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.live.kite as kite_module
+
+    broker, fake = await _verified_broker(tmp_path, "AB1234")
+    await broker.verify_account()
+    real = kite_module.time.monotonic()
+    monkeypatch.setattr(kite_module.time, "monotonic", lambda: real + 60)
+    with pytest.raises(BrokerRejected):
+        await broker.place(order())
+    assert not fake.orders
 
 
 async def test_a_row_without_filled_quantity_is_an_unknown_outcome(

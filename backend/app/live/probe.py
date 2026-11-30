@@ -122,6 +122,7 @@ class LiveProbeService:
         self._alert = alert or _default_alert
         self._sleep = sleep
         self._tasks: set[asyncio.Task[None]] = set()
+        self._starts: set[asyncio.Task[ProbeStart]] = set()
         self._running: set[uuid.UUID] = set()  # probes a start or worker here owns
         self._supervised: set[uuid.UUID] = set()  # probes with a worker task here
         self._recovery_pending = False
@@ -147,11 +148,21 @@ class LiveProbeService:
         if key in self._running:
             raise ApiError(409, "IDEMPOTENCY_CONFLICT", "That Idempotency-Key is in use.")
         self._running.add(key)
-        try:
-            return await self._start_claimed(user_id, key, body, digest, quote, t0)
-        finally:
+        # The claimed start runs as its own task, shielded from the request: a client
+        # disconnect after the buy may have gone out must not stop it before the exit
+        # worker is supervised.
+        task = asyncio.create_task(self._start_claimed(user_id, key, body, digest, quote, t0))
+        self._starts.add(task)
+
+        def _finished(done: asyncio.Task[ProbeStart]) -> None:
+            self._starts.discard(done)
             if key not in self._supervised:
                 self._running.discard(key)  # no worker took over the claim
+            if not done.cancelled():
+                done.exception()  # retrieved, so an abandoned failure is not "never retrieved"
+
+        task.add_done_callback(_finished)
+        return await asyncio.shield(task)
 
     async def _start_claimed(
         self,
@@ -297,7 +308,7 @@ class LiveProbeService:
     async def shutdown(self) -> None:
         """Cancel every running probe task and wait for each to record its end,
         so the database stays open until they have."""
-        tasks = list(self._tasks)
+        tasks = [*self._starts, *self._tasks]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

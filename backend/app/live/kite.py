@@ -61,6 +61,7 @@ _PAISE = Decimal(100)
 READ_INTERVAL_SECONDS = 0.15  # about 6 reads a second, under Kite's 10
 QUOTE_INTERVAL_SECONDS = 1.05  # Kite allows one quote request a second
 RATE_LIMIT_COOLDOWN_SECONDS = 1.0
+ACCOUNT_CHECK_MAX_AGE_SECONDS = 30.0  # keep-warm checks the account every 10 s
 
 
 class _Refused(BrokerRejected):
@@ -127,8 +128,14 @@ class KiteOrderBroker:
         timeout_seconds: float = 3.0,
         read_interval_seconds: float = READ_INTERVAL_SECONDS,
         quote_interval_seconds: float = QUOTE_INTERVAL_SECONDS,
+        expected_user_id: str | None = None,
     ) -> None:
         self._api_key = api_key
+        # When set, orders are sent only while a recent /user/profile check showed the
+        # token belongs to this Kite user (so a wrong account's token is never used).
+        self._expected_user_id = expected_user_id
+        self._account_ok_at: float | None = None
+        self._account_wrong = False
         self._token_file = Path(token_file)
         self._clock = clock
         self._http = httpx.AsyncClient(
@@ -166,11 +173,43 @@ class KiteOrderBroker:
     async def _keep_warm(self, interval_seconds: float) -> None:
         while True:
             with contextlib.suppress(Exception):
-                await self._request("GET", "/user/profile")
+                await self.verify_account()
             await asyncio.sleep(interval_seconds)
+
+    async def verify_account(self) -> str | None:
+        """Read /user/profile; remember whether it is the expected Kite user. Returns the
+        user id (None when unreadable). A wrong id blocks orders until a later check
+        shows the right one."""
+        body = await self._send("GET", "/user/profile")
+        data = body.get("data") if isinstance(body, dict) else None
+        user_id = data.get("user_id") if isinstance(data, dict) else None
+        if not isinstance(user_id, str) or not user_id:
+            return None
+        if self._expected_user_id is None:
+            return user_id
+        if user_id == self._expected_user_id:
+            self._account_wrong = False
+            self._account_ok_at = time.monotonic()
+        else:
+            self._account_wrong = True
+            self._account_ok_at = None
+        return user_id
+
+    def _require_account(self) -> None:
+        if self._expected_user_id is None:
+            return
+        fresh = (
+            self._account_ok_at is not None
+            and time.monotonic() - self._account_ok_at <= ACCOUNT_CHECK_MAX_AGE_SECONDS
+        )
+        if self._account_wrong or not fresh:
+            raise BrokerRejected("the Kite account is not verified")
 
     # --- OrderBroker ---------------------------------------------------------
     async def place(self, order: BrokerOrder) -> Placed:
+        if order.product != "MIS" or order.validity != "IOC":
+            raise BrokerRejected("the Kite adapter sends MIS IOC orders only")
+        self._require_account()
         exchange, symbol = _tradingsymbol(order.instrument_id)
         form = {
             "exchange": exchange,

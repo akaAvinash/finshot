@@ -55,6 +55,7 @@ def setup(live: Callable[..., Any]) -> tuple[Browser, FakeKite, Any]:  # noqa: F
         kite_api_key="K",
         kite_access_token_file=str(tmp / "token"),
         live_kite_orders_acknowledged=True,
+        live_kite_user_id="AB1234",
     )
     assert arm(browser).status_code == 200
     return browser, holder[0], client

@@ -318,3 +318,36 @@ async def test_publish_without_a_credential_is_refused(tmp_path: Path) -> None:
     with pytest.raises(BrokerMalformedResponseError):
         await adapter.publish("zerodha", grant)
     assert token.read_text() == "tok-789"
+
+
+async def test_check_passes_for_the_connected_account(tmp_path: Path) -> None:
+    adapter, _ = make(tmp_path, FULL)
+    await adapter.check("zerodha", "AB1234")
+
+
+async def test_check_reports_a_token_the_broker_ended(tmp_path: Path) -> None:
+    adapter, _ = make(tmp_path, {("GET", "/user/profile"): 403})
+    with pytest.raises(BrokerAuthInvalidError):
+        await adapter.check("zerodha", "AB1234")
+
+
+async def test_check_refuses_another_account_and_a_missing_token(tmp_path: Path) -> None:
+    adapter, token = make(tmp_path, FULL)
+    with pytest.raises(BrokerAuthInvalidError):
+        await adapter.check("zerodha", "ZZ9999")
+    token.unlink()
+    with pytest.raises(BrokerAuthInvalidError):
+        await adapter.check("zerodha", "AB1234")
+    with pytest.raises(BrokerCapabilityUnsupportedError):
+        await adapter.check("fyers", "AB1234")
+
+
+@pytest.mark.parametrize("profile", [{}, {"user_id": ""}, {"user_id": None}, {"user_id": 7}])
+async def test_a_profile_without_a_user_id_is_malformed_not_a_mismatch(
+    tmp_path: Path, profile: dict[str, Any]
+) -> None:
+    adapter, _ = make(tmp_path, {("GET", "/user/profile"): profile})
+    with pytest.raises(BrokerMalformedResponseError):
+        await adapter.check("zerodha", "AB1234")
+    with pytest.raises(BrokerMalformedResponseError):
+        await adapter.fetch_portfolio("zerodha", "AB1234", ["holdings_read"], NOW)

@@ -675,6 +675,36 @@ def test_a_stale_exchange_snapshot_cannot_restore_a_cancelled_order(
     assert browser.get(f"{ORDERS}/{key}").json()["exchangeStatus"] == "cancelled"
 
 
+def test_an_interrupted_cancel_does_not_block_a_later_attempt(
+    live: Callable[..., LiveSetup], clock: FakeClock
+) -> None:
+    browser, broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    key = resting_order(browser, broker)
+    owner = _owner()
+
+    async def interrupted(broker_order_id: str) -> None:
+        raise asyncio.CancelledError  # the request is cancelled after the claim committed
+
+    original = broker.cancel
+    broker.cancel = interrupted  # type: ignore[method-assign]
+
+    async def first_attempt() -> str:
+        try:
+            await service.cancel(owner, uuid.UUID(key))
+        except asyncio.CancelledError:
+            return "interrupted"
+        return "finished"
+
+    assert client.portal.call(first_attempt) == "interrupted"  # type: ignore[union-attr]
+    state = db_rows(DB_URL or "", "SELECT cancel_state FROM live_submissions")[0]["cancel_state"]
+    assert state == "unknown"  # the claim was released, not left as requested
+    broker.cancel = original  # type: ignore[method-assign]
+    open_step_up(clock)
+    retried = browser.send("POST", f"{ORDERS}/{key}/cancel", headers=browser.headers())
+    assert retried.status_code == 202 and retried.json()["cancelState"] == "confirmed"
+
+
 def test_a_stale_cancel_claim_does_not_block_a_retry(
     live: Callable[..., LiveSetup], clock: FakeClock
 ) -> None:

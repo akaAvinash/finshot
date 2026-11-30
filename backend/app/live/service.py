@@ -141,6 +141,8 @@ class LiveOrderService:
         self._sessions = session_factory
         self._broker = broker
         self._clock = clock
+        # Set while probe recovery is unfinished: no new entry orders, exits still go.
+        self.entries_blocked = False
         # In-process view of the kill switch, read with no await before place(): owners
         # with an engage in progress (a count, so overlapping engages cannot clear each
         # other) and owners whose engage this process has committed.
@@ -632,6 +634,10 @@ class LiveOrderService:
             )
             await db.flush()
             return (0, now)
+        if self.entries_blocked:
+            raise _error(
+                403, "RISK_BLOCKED", "Earlier probes are still being ended; try again shortly."
+            )
         kill = await db.get(LiveKillSwitch, user_id)
         if kill is not None and kill.engaged:
             raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")

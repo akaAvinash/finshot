@@ -749,6 +749,67 @@ def test_an_outcome_write_failure_after_the_buy_still_supervises_the_exit(
     assert broker.place_calls == 2  # one buy and one sell, never a second buy
 
 
+def test_a_failed_outcome_write_and_lookup_still_end_the_probe_through_retried_recovery(
+    live: Callable[..., LiveSetup],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(probe_module.asyncio, "sleep", _fast_sleep)
+    browser, broker, client = setup(live)
+    orders, probes, _ = hooked(client)
+    real_record = orders._record_outcome
+    real_sessions = probes._sessions
+    state = {"record_failed": False, "lookup_failed": False}
+
+    async def flaky_record(*args: Any, **kw: Any) -> Any:
+        if not state["record_failed"]:
+            state["record_failed"] = True
+            raise RuntimeError("database unavailable")
+        return await real_record(*args, **kw)
+
+    def flaky_sessions() -> Any:
+        if state["record_failed"] and not state["lookup_failed"]:
+            state["lookup_failed"] = True
+            raise RuntimeError("database unavailable")
+        return real_sessions()
+
+    orders._record_outcome = flaky_record
+    probes._sessions = flaky_sessions
+    _gate(client)
+    probe_id = str(uuid.uuid4())
+    assert start(browser, key=probe_id).status_code == 500
+    for _ in range(100):
+        got = browser.get(f"{PROBES}/{probe_id}").json()
+        if got["state"] == "exit_failed":
+            break
+        time.sleep(0.05)
+    assert got["state"] == "exit_failed"
+    assert broker.place_calls == 1  # never a second buy
+    assert kill_state(browser)["engaged"] is True
+
+
+def test_ordinary_entries_are_blocked_while_probe_recovery_is_pending(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    _, _, client = setup(live)
+    orders, probes, _ = hooked(client)
+    owner = _owner()
+
+    async def broken(*_args: Any, **_kw: Any) -> Any:
+        raise RuntimeError("database unavailable")
+
+    orders.set_kill_switch = broken
+
+    async def attempt() -> str:
+        probes.retry_recovery()
+        try:
+            await orders.submit(owner, uuid.uuid4(), _limit())
+        except ApiError as exc:
+            return f"{exc.status_code} {exc.code}"
+        return "accepted"
+
+    assert client.portal.call(attempt) == "403 RISK_BLOCKED"
+
+
 def test_a_marks_write_failure_after_the_buy_still_supervises_the_exit(
     live: Callable[..., LiveSetup],  # noqa: F811
 ) -> None:

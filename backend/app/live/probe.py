@@ -179,14 +179,21 @@ class LiveProbeService:
             # A non-API failure (for example while recording the broker outcome) can
             # leave a committed buy that may have been sent. Supervise it rather than
             # leave an open position with no exit; never submit a second buy.
-            async with self._sessions() as db:
-                buy_state = (
-                    await db.execute(
-                        select(LiveSubmission.state).where(
-                            LiveSubmission.id == buy_key, LiveSubmission.probe_id == key
+            try:
+                async with self._sessions() as db:
+                    buy_state = (
+                        await db.execute(
+                            select(LiveSubmission.state).where(
+                                LiveSubmission.id == buy_key, LiveSubmission.probe_id == key
+                            )
                         )
-                    )
-                ).scalar_one_or_none()
+                    ).scalar_one_or_none()
+            except Exception:
+                # The database is still down, so the buy's state is unknown: end any
+                # active probe through retried recovery, and refuse entries until then.
+                logger.exception("live_probe_lookup_failed_after_reservation", probe_id=str(key))
+                self.retry_recovery()
+                raise
             if buy_state is None:
                 raise
             logger.exception("live_probe_submit_failed_after_reservation", probe_id=str(key))
@@ -576,6 +583,9 @@ class LiveProbeService:
     def retry_recovery(self) -> None:
         """Keep recovering in the background, with bounded backoff, until it works.
         New probes are refused until it has, so recovery needs no time cutoff."""
+        self._orders.entries_blocked = True
+        if self._recovery_pending:
+            return
         self._recovery_pending = True
         task = asyncio.create_task(self._recover_until_done())
         self._tasks.add(task)
@@ -588,6 +598,7 @@ class LiveProbeService:
             try:
                 await self.recover()
                 self._recovery_pending = False
+                self._orders.entries_blocked = False
                 return
             except Exception:
                 logger.exception("live_probe_recovery_retry_failed")

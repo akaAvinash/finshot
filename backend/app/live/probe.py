@@ -15,6 +15,7 @@ as microseconds after T0."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import time
@@ -275,13 +276,20 @@ class LiveProbeService:
         try:
             await self._flow(user_id, probe_id, t0, marks, order, buy_state)
         except asyncio.CancelledError:
-            await asyncio.shield(self._fail_if_active(user_id, probe_id))
+            # Shutting down: one best-effort attempt. If the kill switch cannot be engaged
+            # the probe stays active and startup recovery ends it.
+            with contextlib.suppress(Exception):
+                await asyncio.shield(
+                    self._fail_if_active(user_id, probe_id, wait_for_kill_switch=False)
+                )
             raise
         except Exception:
             logger.exception("live_probe_failed", probe_id=str(probe_id))
             await self._fail_if_active(user_id, probe_id)
 
-    async def _fail_if_active(self, user_id: uuid.UUID, probe_id: uuid.UUID) -> None:
+    async def _fail_if_active(
+        self, user_id: uuid.UUID, probe_id: uuid.UUID, *, wait_for_kill_switch: bool = True
+    ) -> None:
         """An unexpected error or cancellation: whatever step the probe was in may
         have left a position, so end it as exit_failed unless it already ended."""
         async with self._sessions() as db:
@@ -289,7 +297,12 @@ class LiveProbeService:
                 await db.execute(select(LiveProbe.state).where(LiveProbe.id == probe_id))
             ).scalar_one_or_none()
         if state in PROBE_ACTIVE_STATES:
-            await self._fail(user_id, probe_id, _CANCEL_CODES.get(state))
+            await self._fail(
+                user_id,
+                probe_id,
+                _CANCEL_CODES.get(state),
+                wait_for_kill_switch=wait_for_kill_switch,
+            )
 
     async def _flow(
         self,
@@ -472,6 +485,7 @@ class LiveProbeService:
         code: str | None,
         *,
         quantity: int | None = None,
+        wait_for_kill_switch: bool = True,
     ) -> None:
         """End the probe as exit_failed: engage the kill switch and alert the
         owner. Nothing is retried and nothing is sent."""
@@ -480,6 +494,9 @@ class LiveProbeService:
         # engaged the probe stays active (its reservation held) and engagement is retried.
         delay = 1.0
         while not await self._engage_kill_switch(user_id):
+            if not wait_for_kill_switch:
+                # Startup recovery must not block: the caller retries in the background.
+                raise RuntimeError("kill switch could not be engaged")
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30.0)
         await self._save(probe_id, state="exit_failed", failure_code=code)
@@ -525,7 +542,9 @@ class LiveProbeService:
                 )
             ).all()
         for probe_id, user_id, state in rows:
-            await self._fail(user_id, probe_id, _CANCEL_CODES.get(state))
+            await self._fail(
+                user_id, probe_id, _CANCEL_CODES.get(state), wait_for_kill_switch=False
+            )
         return len(rows)
 
     def retry_recovery(self) -> None:

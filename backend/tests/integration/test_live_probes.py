@@ -709,8 +709,12 @@ def test_a_failed_kill_switch_engage_keeps_the_probe_active_until_it_works(
         if browser.get(f"{PROBES}/{probe_id}").json()["state"] == "holding":
             break
         time.sleep(0.05)
-    client.portal.call(probes.recover)  # type: ignore[union-attr]
-    got = browser.get(f"{PROBES}/{probe_id}").json()
+    client.portal.call(_retry_recovery, probes)
+    for _ in range(100):
+        got = browser.get(f"{PROBES}/{probe_id}").json()
+        if got["state"] == "exit_failed":
+            break
+        time.sleep(0.05)
     assert got["state"] == "exit_failed"
     assert kill_state(browser)["engaged"] is True
     assert "KILL_SWITCH_ENGAGE_FAILED" in alerts.names
@@ -718,6 +722,10 @@ def test_a_failed_kill_switch_engage_keeps_the_probe_active_until_it_works(
 
 async def _fast_sleep(_seconds: float) -> None:
     return None
+
+
+async def _retry_recovery(probes: Any) -> None:
+    probes.retry_recovery()
 
 
 def test_a_marks_write_failure_after_the_buy_still_supervises_the_exit(
@@ -778,3 +786,24 @@ def test_a_quote_that_goes_stale_during_the_reservation_is_not_sent(
     assert broker.place_calls == 0
     rows = db_rows(DB_URL or "", "SELECT state, failure_code FROM live_probes")
     assert [(r["state"], r["failure_code"]) for r in rows] == [("refused", "RISK_BLOCKED")]
+
+
+def test_startup_recovery_does_not_block_when_the_kill_switch_cannot_be_engaged(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, _, client = setup(live)
+    orders, probes, _ = hooked(client)
+    _gate(client)
+    probe_id = start(browser).json()["probeId"]
+    for _ in range(100):
+        if browser.get(f"{PROBES}/{probe_id}").json()["state"] == "holding":
+            break
+        time.sleep(0.05)
+
+    async def broken(*_args: Any, **_kw: Any) -> Any:
+        raise RuntimeError("database unavailable")
+
+    orders.set_kill_switch = broken
+    with pytest.raises(RuntimeError):  # raised, not looped: startup then retries in background
+        client.portal.call(probes.recover)  # type: ignore[union-attr]
+    assert browser.get(f"{PROBES}/{probe_id}").json()["state"] == "holding"

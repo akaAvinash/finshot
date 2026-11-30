@@ -481,7 +481,8 @@ def test_a_buy_refused_at_dispatch_ends_the_probe_refused(
     browser, broker, client = setup(live)
     orders, _, alerts = hooked(client)
 
-    async def refuse(*_args: Any, **_kw: Any) -> None:
+    async def refuse(row: Any, reserved: Any, **kw: Any) -> None:
+        await orders._record_outcome(row.id, "rejected", None, code="KILL_SWITCH_ENGAGED")
         raise ApiError(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
 
     orders._check_dispatch = refuse
@@ -489,7 +490,7 @@ def test_a_buy_refused_at_dispatch_ends_the_probe_refused(
     assert (response.status_code, code(response)) == (403, "LIVE_KILL_SWITCH_ENGAGED")
     assert broker.place_calls == 0
     rows = db_rows(DB_URL or "", "SELECT state, failure_code FROM live_probes")
-    assert [(r["state"], r["failure_code"]) for r in rows] == [("refused", "BUY_REFUSED")]
+    assert [(r["state"], r["failure_code"]) for r in rows] == [("refused", "KILL_SWITCH_ENGAGED")]
     assert alerts.names == []
 
 
@@ -637,4 +638,19 @@ def test_a_failed_startup_recovery_keeps_retrying_until_the_probe_ends(
     assert len(calls) >= 2
     assert kill_state(browser)["engaged"] is True
     assert alerts.names == ["PROBE_EXIT_FAILED"]
+    assert broker.place_calls == 1
+
+
+def test_a_lost_same_key_race_never_refuses_the_winning_probe(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, broker, client = setup(live)
+    _gate(client)
+    key = str(uuid.uuid4())
+    first = start(browser, body(), key=key)
+    assert first.status_code == 202
+    other = start(browser, body(quantity=2), key=key)  # same key, different probe
+    assert (other.status_code, code(other)) == (409, "IDEMPOTENCY_CONFLICT")
+    probe_id = first.json()["probeId"]
+    assert browser.get(f"{PROBES}/{probe_id}").json()["state"] in ACTIVE
     assert broker.place_calls == 1

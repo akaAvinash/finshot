@@ -189,11 +189,25 @@ class LiveProbeService:
         return ProbeStart(await self._read(key), 202)
 
     async def _refuse(self, probe_id: uuid.UUID) -> None:
+        """End a probe whose own buy was recorded as rejected at dispatch (never
+        sent). Anything else, such as a lost idempotency race, leaves the probe alone."""
         async with self._sessions() as db, db.begin():
+            code = (
+                await db.execute(
+                    select(LiveSubmission.rejection_code).where(
+                        LiveSubmission.id == uuid.uuid5(probe_id, "buy"),
+                        LiveSubmission.probe_id == probe_id,
+                        LiveSubmission.state == "rejected",
+                    )
+                )
+            ).first()
+            if code is None:
+                return
+            failure = "KILL_SWITCH_ENGAGED" if code[0] == "KILL_SWITCH_ENGAGED" else "RISK_BLOCKED"
             await db.execute(
                 update(LiveProbe)
                 .where(LiveProbe.id == probe_id, LiveProbe.state.in_(PROBE_ACTIVE_STATES))
-                .values(state="refused", failure_code="BUY_REFUSED", updated_at=self._clock())
+                .values(state="refused", failure_code=failure, updated_at=self._clock())
             )
 
     async def shutdown(self) -> None:

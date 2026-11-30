@@ -439,9 +439,25 @@ paths:
         not by the entry gates. Arming expiry, disarm, an engaged kill
         switch, the trading window end and the daily order limit never block
         it, because it only reduces the position the probe opened. It still
-        requires the live orders feature, the owner's broker connection, a
-        sell quantity no larger than the buy's filled quantity, and the
-        same instrument and product. It cannot add exposure.
+        requires the live orders feature, the owner's broker connection and
+        the same instrument and product. If any of these is missing at the
+        moment the sell is due, nothing is sent, and the probe ends as
+        `exit_failed` (EXIT_NOT_DISPATCHED), the server engages the kill
+        switch and alerts the owner to exit manually. The sell is never
+        retried.
+
+        Position bound: the sell never exceeds the position the probe still
+        holds, so it cannot add exposure. While a probe holds, the server
+        reserves that position: an ordinary order on the same instrument and
+        product is refused with 409 LIVE_POSITION_RESERVED. Orders placed
+        outside FinShot cannot be blocked, so at the end of the hold, before
+        T6 is marked and outside every sell timing, the server reads the
+        broker's net position for the instrument and product and sells the
+        lesser of the filled quantity and that position. If the position is
+        zero, nothing is sent, and the probe ends as `exit_failed`
+        (POSITION_MISMATCH) with the kill switch engaged and the owner
+        alerted. If the position cannot be read, the probe ends as
+        `exit_failed` (EXIT_NOT_DISPATCHED) the same way.
 
         When the buy ends with `filledQuantity` above zero (complete, or IOC
         partly filled then cancelled), the probe waits `holdSeconds`, then
@@ -455,6 +471,20 @@ paths:
         owner, and the position is left for manual exit. The probe never
         retries a sell automatically. Same Idempotency-Key and body return
         the existing probe.
+
+        Unknown buy outcome: while the buy outcome is unknown the probe is
+        `reconciling` and never sends a second buy. The server reconciles
+        against the broker order book by account, tag and dispatch time for
+        up to 60 seconds. A positive filled quantity moves the probe to
+        `holding` for exactly that quantity, and the same hold, position
+        check and sell path applies, with the hold counted from the moment
+        the fill is reconciled. A zero fill ends the probe as `not_filled`.
+        If the outcome is still unknown after 60 seconds, the probe ends as
+        `exit_failed` (BUY_OUTCOME_UNKNOWN), the server engages the kill
+        switch and alerts the owner to check Kite. Reconciliation continues
+        and the submission keeps updating. If it later finds a positive
+        fill, the server alerts the owner again with the quantity and sends
+        no automatic sell, so the owner is the exit owner of that position.
 
         Timings use a monotonic clock in microseconds. Kite and exchange
         timestamps are reported as Kite sends them. Order updates can arrive
@@ -736,7 +766,7 @@ components:
       properties:
         probeId: { type: string, format: uuid }
         state:
-          enum: [buying, holding, selling, completed, not_filled, exit_failed, refused]
+          enum: [buying, reconciling, holding, selling, completed, not_filled, exit_failed, refused]
         instrumentId:
           $ref: './openapi.yaml#/components/schemas/InstrumentId'
         quantity: { type: integer, minimum: 1 }
@@ -745,7 +775,7 @@ components:
         sellClientOrderId: { type: string, format: uuid }
         failureCode:
           description: Set for not_filled, exit_failed and refused.
-          enum: [BUY_NOT_FILLED, SELL_NOT_FILLED, SELL_OUTCOME_UNKNOWN, BUY_OUTCOME_UNKNOWN, RISK_BLOCKED, KILL_SWITCH_ENGAGED, QUOTE_STALE]
+          enum: [BUY_NOT_FILLED, SELL_NOT_FILLED, SELL_OUTCOME_UNKNOWN, BUY_OUTCOME_UNKNOWN, EXIT_NOT_DISPATCHED, POSITION_MISMATCH, RISK_BLOCKED, KILL_SWITCH_ENGAGED, QUOTE_STALE]
         realizedPnlPaise:
           type: integer
           description: Sell value minus buy value, before charges. Present once completed.
@@ -808,6 +838,7 @@ components:
             - OUTSIDE_TRADING_WINDOW
             - ORDER_NOT_OPEN
             - REVISION_CONFLICT
+            - LIVE_POSITION_RESERVED
         message: { type: string }
         requestId: { type: string }
 x-verification:
@@ -851,6 +882,17 @@ x-verification:
     the filled quantity; only zero filled ends not_filled. Early update: an
     order update that arrives before the placement reply still produces
     non-negative timings measured from T2 and T6.
+    Exit failures: the live orders feature is disabled during the hold, the
+    position cannot be read, the broker position is zero, or it is smaller
+    than the filled quantity (the sell is capped at the position): the
+    probe ends exit_failed with the kill switch engaged and the owner
+    alerted, and no sell is retried. An ordinary order on the probe's
+    instrument and product during the hold returns 409
+    LIVE_POSITION_RESERVED. Unknown buy outcome: the probe is reconciling
+    and sends no second buy; a reconciled positive fill holds and sells
+    that quantity; a zero fill ends not_filled; still unknown after 60
+    seconds ends exit_failed with BUY_OUTCOME_UNKNOWN, and a fill found
+    later alerts the owner without an automatic sell.
     Report p50 and p95 of appUs over at least 1,000 mock probes.
   live-pilot: |
     Two separately approved steps, each needing the owner's written approval

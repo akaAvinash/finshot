@@ -32,7 +32,7 @@ class SimulatedBroker:
     def __init__(self, clock: Callable[[], datetime]) -> None:
         self._clock = clock
         self._ids = itertools.count(1)
-        self._run_id = secrets.token_hex(3).upper()  # unique per broker instance
+        self._run_id = secrets.token_hex(8).upper()  # unique per broker instance
         self._orders: dict[str, BrokerOrderRecord] = {}
         self._quotes: dict[str, tuple[int, int]] = {}
         self._positions: dict[tuple[str, str], int] = {}

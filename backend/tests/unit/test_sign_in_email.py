@@ -212,7 +212,7 @@ def _smtp_settings(make_settings: SettingsFactory) -> Any:
         smtp_starttls=False,
         smtp_from="finshot@ksaklabs.com",
         smtp_username="finshot@ksaklabs.com",
-        smtp_password="pw-never-printed",
+        smtp_password="test-smtp-canary-password",
     )
 
 
@@ -233,7 +233,7 @@ def test_email_test_sends_a_sample_code_and_prints_no_secrets(
     code = asyncio.run(admin._email_test(_smtp_settings(make_settings), "me@example.com"))
     out = capsys.readouterr()
     assert code == 0 and "m***@example.com" in out.out
-    assert "pw-never-printed" not in out.out + out.err
+    assert "test-smtp-canary-password" not in out.out + out.err
     assert len(transport.messages) == 1 and transport.messages[0]["To"] == "me@example.com"
 
 

@@ -163,8 +163,9 @@ def test_ended_broker_token_keeps_the_socket_open_and_recovers(
         assert all(frame["type"] == "status" for frame in frames[:-1])  # no quotes first
         assert sorted(q["instrumentId"] for q in frames[-1]["quotes"]) == sorted(IDS)
         follow = frames_until(ws, "quotes")
-        states = [f["state"] for f in frames + follow if f["type"] == "status"]
-        assert states[-1] == "live" or "live" in states
+        # Unavailable throughout until the snapshot; live is reported after it.
+        assert {f["state"] for f in frames[:-1] if f["type"] == "status"} <= {"unavailable"}
+        assert "live" in [f["state"] for f in follow if f["type"] == "status"]
 
 
 def test_no_snapshot_means_unavailable_even_when_the_ticker_is_live(

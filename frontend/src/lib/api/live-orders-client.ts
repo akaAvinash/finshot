@@ -27,8 +27,12 @@ export async function setLiveKillSwitch(engaged: boolean, revision: number) {
   return read(await writeAccount(killSwitchPath, "PUT", { engaged, revision }), isLiveKillSwitch);
 }
 
-export async function startLiveProbe(instrumentId: string, maxBuyPricePaise: number, idempotencyKey: string) {
-  const body = { instrumentId, maxBuyPricePaise, quantity: 1, product: "MIS", holdSeconds: 300 };
+export async function startLiveProbe({ instrumentId, maxBuyPricePaise, quantity }: {
+  instrumentId: string;
+  maxBuyPricePaise: number;
+  quantity: number;
+}, idempotencyKey: string) {
+  const body = { instrumentId, maxBuyPricePaise, quantity, product: "MIS", holdSeconds: 300 };
   return read(await writeAccount(probesPath, "POST", body, undefined, idempotencyKey), isLiveProbe);
 }
 

@@ -54,7 +54,8 @@ export function createLiveOrdersFixture() {
       if (probes.has(key)) return [200, probes.get(key).probe];
       if (killSwitch.engaged) return error(403, "LIVE_KILL_SWITCH_ENGAGED");
       if (!arming.armed) return error(403, "LIVE_ORDERS_NOT_ARMED");
-      if (body?.instrumentId !== arming.instrumentId || body.quantity !== 1 || body.product !== "MIS" ||
+      if (body?.instrumentId !== arming.instrumentId || !Number.isInteger(body.quantity) ||
+          body.quantity < 1 || body.quantity > 5 || body.product !== "MIS" ||
           body.holdSeconds !== 300 || !Number.isInteger(body.maxBuyPricePaise) || body.maxBuyPricePaise <= 0) {
         return error(400, "INVALID_REQUEST");
       }

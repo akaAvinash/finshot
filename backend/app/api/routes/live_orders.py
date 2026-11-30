@@ -140,7 +140,6 @@ async def cancel_live_order(
     service: Service,
     client_order_id: Annotated[str, Path(alias="clientOrderId")],
 ) -> SubmissionOut:
-    service.require_enabled()
     return await service.cancel(session.user_id, _key(client_order_id))
 
 

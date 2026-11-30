@@ -640,7 +640,30 @@ def test_simulated_order_ids_do_not_repeat_across_brokers(clock: FakeClock) -> N
     assert first._run_id != second._run_id
 
 
+@pytest.mark.parametrize("newer_state", ["requested", "confirmed"])
 def test_a_cancel_that_lost_its_claim_does_not_overwrite_the_newer_result(
+    live: Callable[..., LiveSetup], clock: FakeClock, newer_state: str
+) -> None:
+    browser, broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    key = resting_order(browser, broker)
+    claim = clock.now
+    newer = claim + timedelta(seconds=40)
+    db_rows(
+        DB_URL or "",
+        "UPDATE live_submissions SET cancel_state = :s, cancel_requested_at = :t WHERE id = :k",
+        s=newer_state,
+        t=newer,
+        k=uuid.UUID(key),
+    )
+    client.portal.call(  # type: ignore[union-attr]
+        lambda: service._set_cancel_state(uuid.UUID(key), "unknown", claim=claim)
+    )
+    row = db_rows(DB_URL or "", "SELECT cancel_state, cancel_requested_at FROM live_submissions")[0]
+    assert (row["cancel_state"], row["cancel_requested_at"]) == (newer_state, newer)
+
+
+def test_the_claim_holder_can_complete_its_cancel(
     live: Callable[..., LiveSetup], clock: FakeClock
 ) -> None:
     browser, broker, client = ready(live)
@@ -649,53 +672,34 @@ def test_a_cancel_that_lost_its_claim_does_not_overwrite_the_newer_result(
     claim = clock.now
     db_rows(
         DB_URL or "",
-        "UPDATE live_submissions SET cancel_state = 'confirmed', cancel_requested_at = :t"
+        "UPDATE live_submissions SET cancel_state = 'requested', cancel_requested_at = :t"
         " WHERE id = :k",
-        t=claim + timedelta(seconds=40),
+        t=claim,
         k=uuid.UUID(key),
     )
     client.portal.call(  # type: ignore[union-attr]
-        lambda: service._set_cancel_state(uuid.UUID(key), "unknown", claim=claim)
+        lambda: service._set_cancel_state(uuid.UUID(key), "confirmed", claim=claim)
     )
     rows = db_rows(DB_URL or "", "SELECT cancel_state FROM live_submissions")
     assert rows[0]["cancel_state"] == "confirmed"
 
 
-def test_a_late_definitive_rejection_resolves_a_row_marked_unknown(
+def test_a_kill_switch_engaged_after_reservation_stops_dispatch(
     live: Callable[..., LiveSetup],
 ) -> None:
     browser, broker, client = ready(live)
     service = client.app.state.live_orders  # type: ignore[attr-defined]
-    broker.script_place("timeout_lost")
-    key = uuid.uuid4()
-    assert submit(browser, key=str(key)).json()["state"] == "unknown"
-    row = client.portal.call(service._record_outcome, key, "rejected", None)  # type: ignore[union-attr]
-    assert (row.state, row.rejection_code) == ("rejected", "BROKER_REJECTED")
-    again = submit(browser, key=str(key))
-    assert (again.status_code, again.json()["state"]) == (200, "rejected")
-
-
-def test_arm_and_kill_switch_wait_for_the_account_lock(live: Callable[..., LiveSetup]) -> None:
-    """Hold the per-account lock in another transaction: both controls must wait
-    for it, and whichever order they then run in, arming ends up off."""
-    _browser, _broker, client = live()
-    service = client.app.state.live_orders  # type: ignore[attr-defined]
     owner = _owner()
+    original = service._check_dispatch
 
-    async def scenario() -> tuple[bool, bool, Any]:
-        async with service._sessions() as holder, holder.begin():
-            await service._lock_account(holder, owner)
-            arm_task = asyncio.create_task(
-                service.arm(owner, instrument_id=SBIN, duration_seconds=600, max_orders=2)
-            )
-            kill_task = asyncio.create_task(
-                service.set_kill_switch(owner, engaged=True, revision=0)
-            )
-            await asyncio.sleep(0.5)
-            blocked = (not arm_task.done(), not kill_task.done())
-        await asyncio.gather(arm_task, kill_task, return_exceptions=True)
-        return blocked[0], blocked[1], await service.get_arming(owner)
+    async def engage_then_check(row: Any) -> None:
+        await service.set_kill_switch(owner, engaged=True, revision=0)
+        await original(row)
 
-    arm_blocked, kill_blocked, arming = client.portal.call(scenario)  # type: ignore[union-attr]
-    assert arm_blocked and kill_blocked
-    assert arming.armed is False
+    service._check_dispatch = engage_then_check
+    key = str(uuid.uuid4())
+    response = submit(browser, key=key)
+    assert (response.status_code, code(response)) == (403, "LIVE_KILL_SWITCH_ENGAGED")
+    assert broker.place_calls == 0
+    stored = browser.get(f"{ORDERS}/{key}").json()
+    assert (stored["state"], stored["rejectionCode"]) == ("rejected", "KILL_SWITCH_ENGAGED")

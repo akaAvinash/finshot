@@ -361,14 +361,7 @@ class LiveOrderService:
                 raise
             return await self._replay(existing, user_id, digest)
 
-        # The reservation can have waited on a lock or the quote; never dispatch
-        # after arming or the trading window has ended. The order is recorded as
-        # rejected (not sent) and its arming allowance is not returned.
-        if self._clock() >= row.dispatch_deadline:
-            await self._record_outcome(key, "rejected", None, code="DISPATCH_EXPIRED")
-            raise _error(
-                403, "OUTSIDE_TRADING_WINDOW", "Arming or the trading window ended; not sent."
-            )
+        await self._check_dispatch(row)
 
         t_send = time.perf_counter_ns()
         outcome: str
@@ -407,6 +400,23 @@ class LiveOrderService:
             app_ms=(t_send - t_start) / 1e6,
             broker_ms=(t_reply - t_send) / 1e6,
         )
+
+    async def _check_dispatch(self, row: LiveSubmission) -> None:
+        """Recheck authorization immediately before the broker call.
+
+        The reservation can have waited on a lock or the quote, and a kill switch
+        can engage after it committed. Either way the order is stored as rejected
+        (never sent); its arming allowance is not returned."""
+        if self._clock() >= row.dispatch_deadline:
+            await self._record_outcome(row.id, "rejected", None, code="DISPATCH_EXPIRED")
+            raise _error(
+                403, "OUTSIDE_TRADING_WINDOW", "Arming or the trading window ended; not sent."
+            )
+        async with self._sessions() as db:
+            kill = await db.get(LiveKillSwitch, row.user_id)
+        if kill is not None and kill.engaged:
+            await self._record_outcome(row.id, "rejected", None, code="KILL_SWITCH_ENGAGED")
+            raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
 
     async def _require_fresh_quote(self, order: LimitOrderIn) -> None:
         if not self._allowed(order.instrument_id):

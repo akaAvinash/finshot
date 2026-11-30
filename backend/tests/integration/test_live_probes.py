@@ -752,6 +752,32 @@ def test_an_outcome_write_failure_after_the_buy_still_supervises_the_exit(
     assert broker.place_calls == 2  # one buy and one sell, never a second buy
 
 
+def test_an_entry_reserved_before_recovery_began_is_not_sent(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    _, broker, client = setup(live)
+    orders, _, _ = hooked(client)
+    owner = _owner()
+    real = orders._reserve
+
+    async def reserve_then_block(*args: Any, **kw: Any) -> Any:
+        result = await real(*args, **kw)
+        orders.entries_blocked = True  # recovery begins between reservation and dispatch
+        return result
+
+    orders._reserve = reserve_then_block
+
+    async def attempt() -> str:
+        try:
+            await orders.submit(owner, uuid.uuid4(), _limit())
+        except ApiError as exc:
+            return f"{exc.status_code} {exc.code}"
+        return "accepted"
+
+    assert client.portal.call(attempt) == "403 RISK_BLOCKED"
+    assert broker.place_calls == 0
+
+
 def test_a_failed_outcome_write_and_lookup_still_end_the_probe_through_retried_recovery(
     live: Callable[..., LiveSetup],  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,

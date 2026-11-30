@@ -574,6 +574,12 @@ class LiveOrderService:
             # The quote that priced this order went stale while it waited: never sent.
             await self._record_outcome(row.id, "rejected", None, code="RISK_BLOCKED")
             raise _error(403, "RISK_BLOCKED", "The quote is stale, so the order was not sent.")
+        if row.side == "BUY" and self.entries_blocked:
+            # Probe recovery began after this entry was reserved: exits go, entries wait.
+            await self._record_outcome(row.id, "rejected", None, code="RISK_BLOCKED")
+            raise _error(
+                403, "RISK_BLOCKED", "Earlier probes are still being ended; try again shortly."
+            )
         room = (row.dispatch_deadline - self._clock()).total_seconds()
         if room <= 0 or room < min_room:
             await self._record_outcome(row.id, "rejected", None, code="DISPATCH_EXPIRED")

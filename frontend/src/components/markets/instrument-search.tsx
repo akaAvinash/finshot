@@ -1,11 +1,13 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Search, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input, Label } from "@/components/ui/input";
-import type { Instrument, MarketSource } from "@/lib/api/market-types";
+import { ownerMarketClient } from "@/lib/api/market-client";
+import type { Instrument, MarketSource, OwnerInstrumentSearch } from "@/lib/api/market-types";
+import { stagingError } from "@/lib/api/staging-client";
 import { searchInstruments } from "@/lib/market/search";
 import { cn } from "@/lib/utils";
 
@@ -55,40 +57,91 @@ export function InstrumentSearch({ open, onOpenChange, instruments, source, watc
   );
 }
 
-function SearchResults({ instruments, watchlist, onSelect, onToggle }: {
-  instruments: Instrument[];
-  watchlist: string[];
+export function OwnerInstrumentSearch({ onSelect, disabled }: { onSelect: (id: string) => void; disabled: boolean }) {
+  return <SearchResults remote disabled={disabled} onSelect={onSelect} />;
+}
+
+function SearchResults({ instruments = [], watchlist = [], remote = false, disabled = false, onSelect, onToggle }: {
+  instruments?: Instrument[];
+  watchlist?: string[];
+  remote?: boolean;
+  disabled?: boolean;
   onSelect: (id: string) => void;
-  onToggle: (instrument: Instrument, add: boolean) => void;
+  onToggle?: (instrument: Instrument, add: boolean) => void;
 }) {
   const [query, setQuery] = useState("");
+  const [result, setResult] = useState<{ term: string } & ({ data: OwnerInstrumentSearch } | { error: string })>();
   const inputId = useId();
-  const results = searchInstruments(instruments, query);
+  const term = query.trim();
+  const current = result?.term === term ? result : undefined;
+  const data = current && "data" in current ? current.data : undefined;
+  const error = current && "error" in current ? current.error : undefined;
+  const results = remote ? data?.instruments.filter(({ kind }) => kind === "equity") ?? [] : searchInstruments(instruments, query);
+
+  useEffect(() => {
+    if (!remote || !term || disabled) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      const normalized = term.toUpperCase().replace(/[^A-Z0-9]/g, "");
+      const previousName = ["ZOMATO", "NSEZOMATO", "ZOMATOLTD", "ZOMATOLIMITED"].includes(normalized);
+      void ownerMarketClient.searchInstruments(previousName ? "ETERNAL" : term, controller.signal)
+        .then((data) => {
+          if (!controller.signal.aborted) setResult({ term, data });
+        })
+        .catch((error) => {
+          if (!controller.signal.aborted) setResult({ term, error: stagingError(error, "Instrument search is unavailable.") });
+        });
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [remote, term, disabled]);
 
   return (
     <>
-      <div className="relative">
-        <Label htmlFor={inputId} className="sr-only">Search instruments</Label>
-        <Search aria-hidden className="pointer-events-none absolute left-3 top-3.5 size-4 text-muted-foreground" />
-        <Input id={inputId} type="search" value={query} onChange={(event) => setQuery(event.target.value)}
-          placeholder="Try NIFTY 50 or HDFC Bank" className="pl-9" />
+      <div className="grid gap-1">
+        <Label htmlFor={inputId} className={remote ? undefined : "sr-only"}>Search instruments</Label>
+        <div className="relative">
+          <Search aria-hidden className="pointer-events-none absolute left-3 top-3.5 size-4 text-muted-foreground" />
+          <Input id={inputId} type="search" value={query} disabled={disabled} maxLength={remote ? 100 : undefined}
+            onChange={(event) => {
+              if (event.target.value.trim() !== term) setResult(undefined);
+              setQuery(event.target.value);
+            }}
+            placeholder={remote ? "Try ETERNAL or Zomato" : "Try NIFTY 50 or HDFC Bank"} className="pl-9" />
+        </div>
       </div>
-      <p className="sr-only" role="status">{results.length} instruments found</p>
+      {(!remote || data) && <p className={data?.truncated ? "text-xs text-muted-foreground" : "sr-only"} role="status">
+        {results.length} instruments found{data?.truncated && ". Refine your search for more matches."}
+      </p>}
       {results.length > 0 ? (
         <ul aria-label="Instruments" className="-mx-1 max-h-[45dvh] divide-y divide-border overflow-y-auto px-1">
           {results.map((instrument) => (
             <li key={instrument.id} className="flex min-w-0 items-center gap-1 py-1">
-              <button type="button" aria-label={`Select ${instrument.symbol}`} onClick={() => onSelect(instrument.id)}
+              <button type="button" disabled={disabled} aria-label={`Select ${instrument.symbol}`} onClick={() => {
+                onSelect(instrument.id);
+                if (remote) {
+                  setQuery("");
+                  setResult(undefined);
+                }
+              }}
                 className="min-w-0 flex-1 rounded-md px-2 py-2 text-left hover:bg-surface-raised">
                 <span className="block truncate text-sm font-semibold">{instrument.symbol}</span>
                 <span className="block truncate text-xs text-muted-foreground">{instrument.name} · {instrument.exchange}</span>
               </button>
-              <WatchlistToggle instrument={instrument} saved={watchlist.includes(instrument.id)} onToggle={onToggle} />
+              {onToggle && <WatchlistToggle instrument={instrument} saved={watchlist.includes(instrument.id)} onToggle={onToggle} />}
             </li>
           ))}
         </ul>
+      ) : error ? (
+        <p className="text-sm text-negative" role="alert">{error}</p>
+      ) : !remote || term ? (
+        <p className={cn("text-sm text-muted-foreground", !remote && "rounded-lg border border-border px-3 py-8 text-center")}>
+          {remote && !current ? "Searching instruments…" : "No instruments match your search."}
+        </p>
       ) : (
-        <p className="rounded-lg border border-border px-3 py-8 text-center text-sm text-muted-foreground">No instruments match your search.</p>
+        null
       )}
     </>
   );

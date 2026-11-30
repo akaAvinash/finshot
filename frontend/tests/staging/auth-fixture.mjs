@@ -5,7 +5,7 @@ import { stagingReport, stagingReportCsv } from "./paper-report-fixture.mjs";
 import { stagingCandles, stagingInstruments, stagingOverview } from "./market-fixture.mjs";
 import { createAlertsFixture, isAlertsFixtureRequest } from "./alerts-fixture.mjs";
 import { createWorkspaceFixture } from "./workspace-fixture.mjs";
-import { createLiveOrdersFixture } from "./live-orders-fixture.mjs";
+import { createLiveOrdersFixture, probeInstruments, probeQuotes } from "./live-orders-fixture.mjs";
 
 const publicOrigin = "http://127.0.0.1:3101";
 const sessionName = "__Host-tradeo_session";
@@ -173,7 +173,7 @@ createServer(async (request, response) => {
   }
 
   const url = new URL(request.url, publicOrigin);
-  if (request.method === "POST" && /^\/__fixture\/live\/(ready|response-lost|exit-failed)$/.test(url.pathname)) {
+  if (request.method === "POST" && /^\/__fixture\/live\/(ready|response-lost|exit-failed|restricted)$/.test(url.pathname)) {
     liveOrders.setMode(url.pathname.split("/").at(-1));
     return response.writeHead(204).end();
   }
@@ -188,7 +188,7 @@ createServer(async (request, response) => {
     reportMode = url.pathname.split("/").at(-1);
     return response.writeHead(204).end();
   }
-  if (request.method === "POST" && /^\/__fixture\/market\/(ready|empty|stale|unavailable|bad-candles|no-quotes)$/.test(url.pathname)) {
+  if (request.method === "POST" && /^\/__fixture\/market\/(ready|empty|stale|unavailable|bad-candles|no-quotes|moving|closed)$/.test(url.pathname)) {
     marketMode = url.pathname.split("/").at(-1);
     return response.writeHead(204).end();
   }
@@ -226,6 +226,23 @@ createServer(async (request, response) => {
       steppedUp: Date.parse(session.stepUpUntil) > Date.now(),
     });
     return json(response, ...result, { "Cache-Control": "no-store" });
+  }
+
+  if (request.method === "GET" && url.pathname.startsWith("/api/v1/market/owner/")) {
+    if (clientIp !== fixtureAddresses.get("primary") || Object.keys(cookies).some((name) => name !== sessionName) ||
+        request.headers.authorization || request.headers.origin || request.headers["x-csrf-token"]) {
+      return error(response, 400, "UNEXPECTED_HEADERS");
+    }
+    if (!session) return error(response, 401, "UNAUTHENTICATED");
+    if (session.phone === testerNumber) return error(response, 403, "TESTER_ACCESS_DENIED");
+    if (session.phone !== ownerNumber) return error(response, 403, "MARKET_OWNER_FORBIDDEN");
+    if (url.pathname.endsWith("/instruments")) {
+      return json(response, ...probeInstruments(url.searchParams.get("query"), url.searchParams.get("limit")));
+    }
+    if (url.pathname.endsWith("/quotes")) {
+      return json(response, ...probeQuotes(url.searchParams.get("instrumentIds"), marketMode));
+    }
+    return error(response, 404, "NOT_FOUND");
   }
 
   const marketRead = request.method === "GET" && url.pathname.startsWith("/api/v1/market/");

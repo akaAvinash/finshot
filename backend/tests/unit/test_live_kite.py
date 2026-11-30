@@ -264,3 +264,29 @@ def test_kite_caps_have_hard_ceilings(
 def test_the_default_kite_caps_are_the_tight_test_caps(make_settings: SettingsFactory) -> None:
     settings = kite_settings(make_settings)
     assert (settings.live_max_quantity, settings.live_max_order_value_paise) == (1, 50_000)
+
+
+async def test_the_read_only_check_never_writes(
+    kite: tuple[KiteOrderBroker, FakeKite],
+    make_settings: SettingsFactory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import app.live.kite_check as kite_check
+
+    _, fake = kite
+    real = kite_check.KiteOrderBroker
+    monkeypatch.setattr(
+        kite_check,
+        "KiteOrderBroker",
+        lambda **kw: real(**kw, transport=fake.transport()),
+    )
+    token = tmp_path / "token"
+    token.write_text("secret-access-token")
+    settings = make_settings(kite_api_key="K", kite_access_token_file=str(token))
+    assert await kite_check.check(settings, SBIN, 3) == 0
+    out = capsys.readouterr().out
+    assert "passed" in out and "secret-access-token" not in out
+    assert {method for method, _ in fake.requests} == {"GET"}
+    assert not fake.orders

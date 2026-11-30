@@ -51,7 +51,7 @@ class FakeOwnerSource(MockTickSource):
             quote
             for instrument_id in instrument_ids
             if instrument_id in by_id
-            and (quote := quote_from_row(by_id[instrument_id], quote_row(), NOW)) is not None
+            and (quote := quote_from_row(by_id[instrument_id], quote_row())) is not None
         ]
         unknown = [i for i in instrument_ids if i not in by_id]
         return OwnerQuotes(session=current_session(NOW), quotes=quotes, unknown=unknown)
@@ -188,3 +188,48 @@ def test_owner_routes_are_get_only(owner_stream: OwnerFactory) -> None:
     for path in (QUOTES, SEARCH):
         assert client.post(path).status_code in (404, 405)
     assert browser.get(QUOTES + "?instrumentIds=NSE:RELIANCE").status_code == 200
+
+
+BAD_REQUESTS = [
+    QUOTES,
+    f"{QUOTES}?instrumentIds=reliance",
+    f"{QUOTES}?instrumentIds=NSE:RELIANCE,NSE:RELIANCE",
+    SEARCH,
+    f"{SEARCH}?query=",
+    f"{SEARCH}?query=a&limit=0",
+]
+
+
+@pytest.mark.parametrize("url", BAD_REQUESTS)
+def test_a_tester_is_denied_before_parameters_are_checked(signed_in: Browser, url: str) -> None:
+    response = signed_in.get(url)
+    assert response.status_code == 403 and response.json()["code"] == "TESTER_ACCESS_DENIED"
+
+
+@pytest.mark.parametrize("url", BAD_REQUESTS)
+def test_a_disabled_feed_is_404_before_parameters_are_checked(
+    make_app: Callable[..., TestClient], url: str
+) -> None:
+    browser = Browser(make_app())
+    browser.login_ready()
+    response = browser.get(url)
+    assert response.status_code == 404 and response.json()["code"] == "NOT_FOUND"
+
+
+@pytest.mark.parametrize("url", BAD_REQUESTS)
+def test_signed_out_is_401_before_parameters_are_checked(
+    owner_stream: OwnerFactory, url: str
+) -> None:
+    client, _, _ = owner(owner_stream)
+    client.cookies.clear()
+    response = client.get(url)
+    assert response.status_code == 401 and response.json()["code"] == "UNAUTHENTICATED"
+
+
+@pytest.mark.parametrize("url", BAD_REQUESTS)
+def test_a_non_owner_is_403_before_parameters_are_checked(
+    owner_stream: OwnerFactory, url: str
+) -> None:
+    _, other, _ = owner(owner_stream, phone=OTHER_PHONE, owner_phone=PHONE)
+    response = other.get(url)
+    assert response.status_code == 403 and response.json()["code"] == "MARKET_OWNER_FORBIDDEN"

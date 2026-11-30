@@ -111,8 +111,9 @@ def search_catalog(
     return matches[:limit], len(matches) > limit
 
 
-def exchange_time(row: Mapping[str, Any], fallback: datetime) -> datetime:
-    """The quote's exchange timestamp in UTC (the broker sends IST)."""
+def exchange_time(row: Mapping[str, Any]) -> datetime | None:
+    """The quote's exchange timestamp in UTC (the broker sends IST), or None
+    when the row has no usable one. Server time never stands in for it."""
     for key in ("timestamp", "last_trade_time"):
         value = row.get(key)
         if not isinstance(value, str):
@@ -121,12 +122,13 @@ def exchange_time(row: Mapping[str, Any], fallback: datetime) -> datetime:
             return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST).astimezone(UTC)
         except ValueError:
             continue
-    return fallback
+    return None
 
 
-def quote_from_row(entry: CatalogEntry, row: Mapping[str, Any], now: datetime) -> OwnerQuote | None:
+def quote_from_row(entry: CatalogEntry, row: Mapping[str, Any]) -> OwnerQuote | None:
     """One broker quote to the contract's OwnerQuote. A row without a usable
-    price (no trade yet) or one that fails the quote invariants gives None."""
+    price (no trade yet) or exchange timestamp, or one that fails the quote
+    invariants, gives None."""
     try:
         ohlc = row["ohlc"]
         price = float(row["last_price"])
@@ -134,7 +136,9 @@ def quote_from_row(entry: CatalogEntry, row: Mapping[str, Any], now: datetime) -
         if price <= 0 or previous_close <= 0:
             return None
         is_index = entry.instrument.kind == "index"
-        stamp = exchange_time(row, now)
+        stamp = exchange_time(row)
+        if stamp is None:
+            return None
         tick = Tick(
             instrument_id=entry.instrument.id,
             price=price,

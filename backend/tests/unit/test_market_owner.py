@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -77,7 +79,7 @@ def test_search_ranks_like_the_public_search_and_caps_the_result() -> None:
 
 def test_quote_maps_prices_exchange_time_and_trend() -> None:
     catalog = {e.instrument.id: e for e in build_catalog(CSV_TEXT, _CANONICAL_IDS)}
-    quote = quote_from_row(catalog["NSE:RELIANCE"], quote_row(), NOW)
+    quote = quote_from_row(catalog["NSE:RELIANCE"], quote_row())
     assert quote is not None
     assert (quote.price, quote.previous_close, quote.change, quote.trend) == (
         1382.6,
@@ -87,7 +89,7 @@ def test_quote_maps_prices_exchange_time_and_trend() -> None:
     )
     assert quote.volume == 1000
     assert quote.as_of == datetime(2026, 11, 27, 5, 59, 58, tzinfo=UTC)
-    index = quote_from_row(catalog["NSE:NIFTY50"], quote_row(), NOW)
+    index = quote_from_row(catalog["NSE:NIFTY50"], quote_row())
     assert index is not None and index.volume is None
 
 
@@ -102,14 +104,22 @@ def test_quote_maps_prices_exchange_time_and_trend() -> None:
 )
 def test_unusable_rows_give_no_quote(row: dict[str, Any]) -> None:
     catalog = {e.instrument.id: e for e in build_catalog(CSV_TEXT, _CANONICAL_IDS)}
-    assert quote_from_row(catalog["NSE:RELIANCE"], row, NOW) is None
+    assert quote_from_row(catalog["NSE:RELIANCE"], row) is None
 
 
-def test_exchange_time_falls_back_when_missing_or_bad() -> None:
-    assert exchange_time({"timestamp": "nope"}, NOW) == NOW
-    assert exchange_time({"last_trade_time": "2026-11-27 09:15:00"}, NOW) == datetime(
+def test_exchange_time_is_none_when_missing_or_bad() -> None:
+    assert exchange_time({"timestamp": "nope"}) is None
+    assert exchange_time({}) is None
+    assert exchange_time({"last_trade_time": "2026-11-27 09:15:00"}) == datetime(
         2026, 11, 27, 3, 45, tzinfo=UTC
     )
+
+
+def test_valid_prices_without_an_exchange_timestamp_give_no_quote() -> None:
+    catalog = {e.instrument.id: e for e in build_catalog(CSV_TEXT, _CANONICAL_IDS)}
+    row = quote_row()
+    del row["timestamp"]
+    assert quote_from_row(catalog["NSE:RELIANCE"], row) is None
 
 
 @pytest.mark.parametrize(
@@ -220,3 +230,59 @@ async def test_upstream_refusal_is_unavailable_and_logs_no_secret(
         await source.owner_quotes(["NSE:RELIANCE"])
     assert "tok-secret" not in caplog.text and "key-secret" not in caplog.text
     assert json.dumps(NOW.isoformat())
+
+
+async def test_quote_without_a_timestamp_is_left_out_not_stamped_with_now(tmp_path: Path) -> None:
+    stale = quote_row()
+    del stale["timestamp"]
+    body = {"data": {"NSE:RELIANCE": quote_row(), "NSE:INFY": stale}}
+    source = make_source(tmp_path, [], body)
+    result = await source.owner_quotes(["NSE:RELIANCE", "NSE:INFY"])
+    assert [q.instrument_id for q in result.quotes] == ["NSE:RELIANCE"]
+
+
+async def test_two_queued_quote_reads_keep_the_one_per_second_limit(tmp_path: Path) -> None:
+    seen: list[httpx.Request] = []
+    stamps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/instruments/NSE":
+            return httpx.Response(200, text=CSV_TEXT)
+        stamps.append(time.monotonic())
+        return httpx.Response(200, json={"data": {"NSE:RELIANCE": quote_row()}})
+
+    token = tmp_path / "token"
+    token.write_text("tok")
+    source = KiteTickSource(
+        api_key=SecretStr("key"),
+        access_token_file=str(token),
+        clock=lambda: NOW,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    await asyncio.gather(
+        source.owner_quotes(["NSE:RELIANCE"]), source.owner_quotes(["NSE:RELIANCE"])
+    )
+    assert len(stamps) == 2 and stamps[1] - stamps[0] >= 1.0
+
+
+async def test_the_session_is_read_after_the_upstream_request(tmp_path: Path) -> None:
+    clock = {"now": datetime(2026, 11, 27, 9, 59, 59, tzinfo=UTC)}  # 15:29:59 IST
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/instruments/NSE":
+            return httpx.Response(200, text=CSV_TEXT)
+        clock["now"] = datetime(2026, 11, 27, 10, 0, 1, tzinfo=UTC)  # 15:30:01 IST
+        return httpx.Response(200, json={"data": {"NSE:RELIANCE": quote_row()}})
+
+    token = tmp_path / "token"
+    token.write_text("tok")
+    source = KiteTickSource(
+        api_key=SecretStr("key"),
+        access_token_file=str(token),
+        clock=lambda: clock["now"],
+        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    result = await source.owner_quotes(["NSE:RELIANCE"])
+    assert result.session.status == "closed"
+    assert result.session.opens_at == datetime(2026, 11, 30, 3, 45, tzinfo=UTC)

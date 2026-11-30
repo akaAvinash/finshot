@@ -47,6 +47,7 @@ from app.market.stream.ticks import IST, Tick, session_day, session_open
 logger = structlog.get_logger(__name__)
 
 API_ROOT = "https://api.kite.trade"
+QUOTE_INTERVAL_SECONDS = 1.05
 TICKER_URL = "wss://ws.kite.trade"
 
 # Catalog instrument -> Kite NSE tradingsymbol. Instrument tokens are looked
@@ -232,6 +233,7 @@ class KiteTickSource:
         self._cache_seconds = history_cache_seconds
         self._pace = asyncio.Lock()
         self._last_call = 0.0
+        self._last_quote = 0.0
 
     def instrument_ids(self) -> frozenset[str]:
         return frozenset(KITE_SYMBOLS)
@@ -258,9 +260,14 @@ class KiteTickSource:
         # every REST call this source makes.
         async with self._pace:
             wait = self._last_call + 0.35 - time.monotonic()
+            if path == "/quote":
+                # The quote endpoint allows one request a second.
+                wait = max(wait, self._last_quote + QUOTE_INTERVAL_SECONDS - time.monotonic())
             if wait > 0:
                 await asyncio.sleep(wait)
             self._last_call = time.monotonic()
+            if path == "/quote":
+                self._last_quote = self._last_call
             try:
                 response = await self._http.get(
                     f"{API_ROOT}{path}", params=params, headers=self._headers()
@@ -323,7 +330,6 @@ class KiteTickSource:
                 unknown.append(instrument_id)
             else:
                 wanted.append(entry)
-        now = self._clock()
         quotes: list[OwnerQuote] = []
         if wanted:
             response = await self._get(
@@ -337,12 +343,14 @@ class KiteTickSource:
                 raise SourceUnavailableError("empty quote payload")
             for entry in wanted:
                 row = data.get(f"NSE:{entry.kite_symbol}")
-                quote = quote_from_row(entry, row, now) if isinstance(row, dict) else None
+                quote = quote_from_row(entry, row) if isinstance(row, dict) else None
                 if quote is None:
                     logger.warning("kite_quote_missing", instrument=entry.instrument.id)
                     continue
                 quotes.append(quote)
-        return OwnerQuotes(session=current_session(now), quotes=quotes, unknown=unknown)
+        # The session is read after the upstream call, which may have waited
+        # for the pacing lock past the close.
+        return OwnerQuotes(session=current_session(self._clock()), quotes=quotes, unknown=unknown)
 
     # --------------------------------------------------------------- history
 

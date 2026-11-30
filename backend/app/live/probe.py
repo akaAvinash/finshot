@@ -27,7 +27,7 @@ import structlog
 from sqlalchemy import select, update
 
 from app.core.errors import ApiError
-from app.live.broker import TERMINAL_STATUSES
+from app.live.broker import TERMINAL_STATUSES, Quote
 from app.live.models import PROBE_ACTIVE_STATES, LiveProbe, LiveSubmission
 from app.live.schemas import LatencyProbeIn, LatencyProbeOut, LimitOrderIn, ProbeTimingsOut
 from app.live.service import LiveOrderService
@@ -122,7 +122,8 @@ class LiveProbeService:
         self._alert = alert or _default_alert
         self._sleep = sleep
         self._tasks: set[asyncio.Task[None]] = set()
-        self._running: set[uuid.UUID] = set()  # probes this process is supervising
+        self._running: set[uuid.UUID] = set()  # probes a start or worker here owns
+        self._supervised: set[uuid.UUID] = set()  # probes with a worker task here
         self._recovery_pending = False
 
     # --- start and read ------------------------------------------------------------
@@ -141,6 +142,26 @@ class LiveProbeService:
         quote = await self._orders.fresh_quote(body.instrument_id)
         if quote.ask_paise > body.max_buy_price_paise:
             raise ApiError(403, "RISK_BLOCKED", "The best ask is above the maximum buy price.")
+        # Claim the key before anything is reserved (no await since the check), so a
+        # concurrent start cannot run a second worker and recovery leaves it alone.
+        if key in self._running:
+            raise ApiError(409, "IDEMPOTENCY_CONFLICT", "That Idempotency-Key is in use.")
+        self._running.add(key)
+        try:
+            return await self._start_claimed(user_id, key, body, digest, quote, t0)
+        finally:
+            if key not in self._supervised:
+                self._running.discard(key)  # no worker took over the claim
+
+    async def _start_claimed(
+        self,
+        user_id: uuid.UUID,
+        key: uuid.UUID,
+        body: LatencyProbeIn,
+        digest: str,
+        quote: Quote,
+        t0: int,
+    ) -> ProbeStart:
         now = self._clock()
         buy_key = uuid.uuid5(key, "buy")
         probe = LiveProbe(
@@ -230,13 +251,17 @@ class LiveProbeService:
         order: LimitOrderIn,
         buy_state: str,
     ) -> None:
+        if key in self._supervised:
+            return  # one worker per probe
         task = asyncio.create_task(self._run(user_id, key, t0, marks, order, buy_state))
         self._tasks.add(task)
         self._running.add(key)
+        self._supervised.add(key)
 
         def _done(finished: asyncio.Task[None]) -> None:
             self._tasks.discard(finished)
             self._running.discard(key)
+            self._supervised.discard(key)
 
         task.add_done_callback(_done)
 
@@ -530,6 +555,8 @@ class LiveProbeService:
         """End the probe as exit_failed: engage the kill switch and alert the
         owner. Nothing is retried and nothing is sent."""
         code = code or "EXIT_NOT_DISPATCHED"
+        if not await self._is_active(probe_id):
+            return  # it ended while recovery was working: never overwrite or alert
         # Stop new orders before the state shows failed. If the kill switch cannot be
         # engaged the probe stays active (its reservation held) and engagement is retried.
         delay = 1.0
@@ -539,11 +566,25 @@ class LiveProbeService:
                 raise RuntimeError("kill switch could not be engaged")
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30.0)
-        await self._save(probe_id, state="exit_failed", failure_code=code)
+        async with self._sessions() as db, db.begin():
+            ended = await db.execute(
+                update(LiveProbe)
+                .where(LiveProbe.id == probe_id, LiveProbe.state.in_(PROBE_ACTIVE_STATES))
+                .values(state="exit_failed", failure_code=code, updated_at=self._clock())
+            )
+        if not ended.rowcount:
+            return
         details: dict[str, object] = {"probe_id": str(probe_id), "failure_code": code}
         if quantity is not None:
             details["quantity"] = quantity
         self._alert("PROBE_EXIT_FAILED", details)
+
+    async def _is_active(self, probe_id: uuid.UUID) -> bool:
+        async with self._sessions() as db:
+            state = (
+                await db.execute(select(LiveProbe.state).where(LiveProbe.id == probe_id))
+            ).scalar_one_or_none()
+        return state in PROBE_ACTIVE_STATES
 
     async def _engage_kill_switch(self, user_id: uuid.UUID) -> bool:
         orders = self._orders

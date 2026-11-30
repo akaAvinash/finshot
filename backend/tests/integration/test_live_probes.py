@@ -865,6 +865,62 @@ def test_retried_recovery_leaves_a_probe_this_process_is_supervising_alone(
     assert "PROBE_EXIT_FAILED" not in alerts.names
 
 
+def test_a_second_start_for_a_claimed_key_never_runs_a_second_worker(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, broker, client = setup(live)
+    _, probes, alerts = hooked(client)
+    key = uuid.uuid4()
+    probes._running.add(key)  # another start owns this probe key
+    got = start(browser, key=str(key))
+    assert (got.status_code, code(got)) == (409, "IDEMPOTENCY_CONFLICT")
+    assert broker.place_calls == 0
+    assert not probes._supervised
+    probes._running.discard(key)
+    done = run(browser)
+    assert done["state"] == "completed"
+    assert "PROBE_EXIT_FAILED" not in alerts.names
+
+
+def test_recovery_never_ends_a_probe_whose_start_is_still_in_flight(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, broker, client = setup(live)
+    orders, probes, alerts = hooked(client)
+    real = orders._record_outcome
+    ran: list[int] = []
+
+    async def record_after_recovery(*args: Any, **kw: Any) -> Any:
+        # Recovery runs after the buy was sent and before its outcome is recorded.
+        await probes.recover(skip_running=True)
+        ran.append(1)
+        return await real(*args, **kw)
+
+    orders._record_outcome = record_after_recovery
+    done = run(browser)
+    assert ran  # the claimed probe was left alone by that recovery run
+    assert done["state"] == "completed"
+    assert broker.place_calls == 2
+    assert "PROBE_EXIT_FAILED" not in alerts.names
+
+
+def test_recovery_never_overwrites_a_probe_that_already_ended(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, _, client = setup(live)
+    _, probes, alerts = hooked(client)
+    done = run(browser)
+    assert done["state"] == "completed"
+    client.portal.call(_fail_ended, probes, _owner(), done["probeId"])
+    assert browser.get(f"{PROBES}/{done['probeId']}").json()["state"] == "completed"
+    assert "PROBE_EXIT_FAILED" not in alerts.names
+    assert kill_state(browser)["engaged"] is False
+
+
+async def _fail_ended(probes: Any, owner: Any, probe_id: str) -> None:
+    await probes._fail(owner, uuid.UUID(probe_id), "POSITION_MISMATCH")
+
+
 def test_a_marks_write_failure_after_the_buy_still_supervises_the_exit(
     live: Callable[..., LiveSetup],  # noqa: F811
 ) -> None:

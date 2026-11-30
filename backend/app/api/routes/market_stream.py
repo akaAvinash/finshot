@@ -41,7 +41,7 @@ from app.auth.cookies import SESSION_COOKIE
 from app.auth.service import AuthService, SessionInfo
 from app.core.config import Settings
 from app.market.schemas import INSTRUMENT_ID_PATTERN, TIMEFRAMES, MarketCandle, MarketCandles
-from app.market.stream.hub import MarketStreamHub, Subscriber
+from app.market.stream.hub import MarketStreamHub, StatusReason, Subscriber
 from app.market.stream.messages import (
     MarketSnapshotFrame,
     MarketStatusFrame,
@@ -392,7 +392,9 @@ async def _serve(
                     await task
 
 
-def status_frame(hub: MarketStreamHub, status: tuple[FeedState, Any]) -> MarketStatusFrame:
+def status_frame(
+    hub: MarketStreamHub, status: tuple[FeedState, StatusReason | None]
+) -> MarketStatusFrame:
     state, reason = status
     return MarketStatusFrame(state=state, reason=reason, sent_at=hub.now())
 

@@ -36,7 +36,10 @@ close-code rules apply; a quotes connection takes one slot of the shared cap.
 3. `quotes`: the newest quote per changed instrument, coalesced, with no polling
    interval. Never sent before the snapshot, and never older than the last sent.
 
-The upstream feed state never refuses the upgrade. If the snapshot cannot be
+The upstream feed state never refuses the upgrade. Until its snapshot has gone
+out, a quotes connection reports `unavailable` even when the shared ticker is
+live, and a refused token on its snapshot read is reported on that connection
+only (the chart streams keep the ticker's own state). If the snapshot cannot be
 served (token ended, outage), the socket opens, sends `status unavailable`, and
 retries the snapshot every 10 s and when the feed reconnects. After the owner
 presses Brokers > Reconnect the token file changes and the hub's next upstream
@@ -50,8 +53,8 @@ attempt (backoff up to 60 s) restores the feed without any client action.
 | 2 | `Origin` is not exactly `PUBLIC_ORIGIN` | 403 | `ORIGIN_NOT_ALLOWED` |
 | 3 | No session cookie, or it is expired or revoked | 401 | `UNAUTHENTICATED` |
 | 4 | Not the owner, a tester session, or authenticator setup pending | 403 | `MARKET_STREAM_FORBIDDEN` |
-| 5 | Missing, unknown, repeated or extra query parameters; instrument not in the catalog | 400 | `INVALID_REQUEST` |
-| 6 | More than `MARKET_STREAM_MAX_CONNECTIONS` (5) streams, no first tick within `MARKET_STREAM_SNAPSHOT_TIMEOUT_SECONDS` (5), feed down, or history failed | 503 | `MARKET_STREAM_UNAVAILABLE` (with `Retry-After: 5`) |
+| 5 | Chart stream: missing, unknown, repeated or extra query parameters; instrument not in the catalog. Quotes stream: `instrumentIds` missing, empty, repeated, over 100 or duplicated, a malformed id, or any other parameter (an id missing from the catalog is not an error: it is listed in `unknown`) | 400 | `INVALID_REQUEST` |
+| 6 | Either stream: more than `MARKET_STREAM_MAX_CONNECTIONS` (5) streams (checked before any instrument is registered). Chart stream only: no first tick within `MARKET_STREAM_SNAPSHOT_TIMEOUT_SECONDS` (5), feed down, or history failed. The quotes stream opens during an outage instead and reports `status unavailable` | 503 | `MARKET_STREAM_UNAVAILABLE` (with `Retry-After: 5`) |
 
 ## After the upgrade (close codes)
 

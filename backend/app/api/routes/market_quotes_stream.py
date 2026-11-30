@@ -47,10 +47,10 @@ from app.auth.service import AuthService
 from app.core.config import Settings
 from app.market.owner import MAX_QUOTE_IDS, OwnerMarketSource, current_session
 from app.market.schemas import INSTRUMENT_ID_PATTERN, OwnerQuote
-from app.market.stream.hub import MarketStreamHub, QuoteSubscriber
+from app.market.stream.hub import MarketStreamHub, QuoteSubscriber, StatusReason
 from app.market.stream.messages import QuotesSnapshotFrame, QuotesUpdateFrame, wire
 from app.market.stream.source import BrokerAuthError, SourceUnavailableError
-from app.market.stream.ticks import Tick, quote_from_tick
+from app.market.stream.ticks import FeedState, Tick, quote_from_tick
 
 logger = structlog.get_logger(__name__)
 
@@ -105,15 +105,18 @@ async def _snapshot(
 
 async def _try_snapshot(
     hub: MarketStreamHub, settings: Settings, ids: Sequence[str]
-) -> QuotesSnapshotFrame | None:
+) -> tuple[QuotesSnapshotFrame | None, bool]:
+    """The snapshot (None when the feed cannot serve it) and whether the
+    broker refused its authorization. The refusal stays on this connection:
+    a quote read never changes the shared feed state the chart streams see."""
     try:
-        return await _snapshot(hub, settings, ids)
+        return await _snapshot(hub, settings, ids), False
     except BrokerAuthError:
-        hub.note_broker_auth_failed()
         logger.warning("market_quotes_snapshot_broker_auth_refused")
+        return None, True
     except (SourceUnavailableError, TimeoutError, ValidationError) as exc:
         logger.warning("market_quotes_snapshot_failed", error_type=type(exc).__name__)
-    return None
+    return None, False
 
 
 async def quotes_stream(
@@ -129,11 +132,15 @@ async def quotes_stream(
         await _deny(websocket, denied)
         return
 
+    # The cap is checked before registering, so a refused request never adds
+    # up to 100 instruments to the shared upstream subscription.
+    if hub.connection_count >= settings.market_stream_max_connections:
+        await _deny(websocket, _unavailable())
+        return
+
     async with hub.subscribe_quotes(ids) as subscriber:
         try:
-            if hub.connection_count > settings.market_stream_max_connections:
-                raise _unavailable()
-            snapshot = await _try_snapshot(hub, settings, ids)
+            snapshot, auth_refused = await _try_snapshot(hub, settings, ids)
             # The snapshot can take seconds: check the session again right
             # before any market data leaves. Every check from here renews.
             code = await _check_session(auth, settings, token)
@@ -148,7 +155,16 @@ async def quotes_stream(
         code = CLOSE_NORMAL
         try:
             code = await _serve(
-                websocket, hub, subscriber, settings, auth, token, ids, snapshot, checked_at
+                websocket,
+                hub,
+                subscriber,
+                settings,
+                auth,
+                token,
+                ids,
+                snapshot,
+                auth_refused,
+                checked_at,
             )
         except (WebSocketDisconnect, OSError):
             code = 1006
@@ -165,6 +181,7 @@ async def _serve(
     token: str,
     ids: Sequence[str],
     snapshot: QuotesSnapshotFrame | None,
+    auth_refused: bool,
     checked_at: float,
 ) -> int:
     """Send frames until the client leaves or the server closes; returns the
@@ -189,7 +206,7 @@ async def _serve(
     writer = asyncio.create_task(write())
     receiver = asyncio.create_task(websocket.receive())
     ready: asyncio.Task[Any] | None = None
-    retry: asyncio.Task[QuotesSnapshotFrame | None] | None = None
+    retry: asyncio.Task[tuple[QuotesSnapshotFrame | None, bool]] | None = None
     # The last quote sent per instrument. A tick older than it, or the same
     # quote again, is not news. Exchange times have one-second resolution,
     # so a different price at the same time is still sent.
@@ -220,7 +237,18 @@ async def _serve(
             sent[quote.instrument_id] = quote
         return enqueue(frame)
 
-    last_status = hub.status()
+    def view() -> tuple[FeedState, StatusReason | None]:
+        """What this connection reports: until its snapshot has gone out the
+        feed is unavailable to it, whatever the shared ticker says."""
+        state, reason = hub.status()
+        if snapshot is not None:
+            return state, reason
+        if auth_refused:
+            return "unavailable", "brokerSessionEnded"
+        return "unavailable", reason
+
+    last_hub_state = hub.state()
+    last_status = view()
     if snapshot is not None:
         send_snapshot(snapshot)
     enqueue(status_frame(hub, last_status))
@@ -254,15 +282,15 @@ async def _serve(
                 due[0] = time.monotonic() + recheck
                 passed.set()
 
-            status = hub.status()
+            hub_state = hub.state()
             if snapshot is None:
                 if retry is not None and retry in done:
-                    snapshot = retry.result()
+                    snapshot, auth_refused = retry.result()
                     retry = None
                     next_retry = time.monotonic() + SNAPSHOT_RETRY_SECONDS
                     if snapshot is not None and not send_snapshot(snapshot):
                         return await close(CLOSE_OVERLOADED)
-                recovered = last_status[0] == "unavailable" and status[0] != "unavailable"
+                recovered = last_hub_state == "unavailable" and hub_state != "unavailable"
                 if (
                     snapshot is None
                     and retry is None
@@ -284,6 +312,8 @@ async def _serve(
                         return await close(CLOSE_OVERLOADED)
                     last_sent = time.monotonic()
 
+            last_hub_state = hub_state
+            status = view()
             now = time.monotonic()
             if status != last_status or now - last_sent >= settings.market_stream_heartbeat_seconds:
                 if not enqueue(status_frame(hub, status)):

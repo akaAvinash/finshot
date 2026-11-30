@@ -16,6 +16,7 @@ from tests.integration.test_market_stream import (
     HEADERS,
     PATH,
     URL,
+    SilentSource,
     denial,
     owner_stream,
     receive_until_close,
@@ -162,6 +163,27 @@ def test_ended_broker_token_keeps_the_socket_open_and_recovers(
         assert all(frame["type"] == "status" for frame in frames[:-1])  # no quotes first
         assert sorted(q["instrumentId"] for q in frames[-1]["quotes"]) == sorted(IDS)
         follow = frames_until(ws, "quotes")
-        assert any(f["type"] == "status" and f["state"] == "live" for f in follow) or (
-            follow[-1]["type"] == "quotes"
-        )
+        states = [f["state"] for f in frames + follow if f["type"] == "status"]
+        assert states[-1] == "live" or "live" in states
+
+
+def test_no_snapshot_means_unavailable_even_when_the_ticker_is_live(
+    owner_stream: OwnerStream, clock: FakeClock
+) -> None:
+    """The ticker connects (live) but no quote has arrived: this connection
+    must not report live before it has sent a snapshot."""
+    client, _ = owner_stream(source=SilentSource(clock), market_stream_snapshot_timeout_seconds=0.2)
+    with client.websocket_connect(QUOTES_URL, headers=HEADERS) as ws:
+        status = ws.receive_json()
+        assert status["type"] == "status" and status["state"] == "unavailable"
+        assert "reason" not in status
+
+
+def test_a_refused_upgrade_registers_no_instruments(owner_stream: OwnerStream) -> None:
+    client, _ = owner_stream(market_stream_max_connections=1)
+    hub = client.app.state.market_stream  # type: ignore[attr-defined]
+    with client.websocket_connect(URL, headers=HEADERS) as chart:
+        chart.receive_json()
+        wanted = set(hub._wanted.ids)
+        assert denial(client, QUOTES_URL).status_code == 503
+        assert hub._wanted.ids == wanted and hub.connection_count == 1

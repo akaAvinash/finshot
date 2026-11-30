@@ -1130,7 +1130,10 @@ def test_shutdown_while_a_start_is_in_flight_ends_the_probe(
     _, probes, _ = hooked(client)
     entered: list[asyncio.Event] = []
 
+    sent: list[int] = []
+
     async def stuck(*_args: Any, **_kw: Any) -> Any:
+        sent.append(1)
         entered[0].set()  # the buy is dispatched; its answer never arrives
         await asyncio.Event().wait()
 
@@ -1162,4 +1165,4 @@ def test_shutdown_while_a_start_is_in_flight_ends_the_probe(
     rows = db_rows(DB_URL or "", "SELECT state FROM live_probes")
     assert [r["state"] for r in rows] == ["exit_failed"]
     assert kill_state(browser)["engaged"] is True
-    assert broker.place_calls == 0  # nothing further was sent
+    assert sent == [1]  # the one buy; cleanup sent nothing more

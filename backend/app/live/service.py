@@ -127,6 +127,10 @@ class LiveOrderService:
         self._sessions = session_factory
         self._broker = broker
         self._clock = clock
+        # Owners whose kill switch is engaged or being engaged in this process. Set
+        # before the engage transaction starts and read with no await before place(),
+        # so a dispatch cannot start after an in-process engage has begun.
+        self._engaged: set[uuid.UUID] = set()
 
     # --- helpers -------------------------------------------------------------
     def require_enabled(self) -> None:
@@ -214,6 +218,34 @@ class LiveOrderService:
         revision: int,
         updated_by: str = "owner",
         reason: str | None = None,
+    ) -> KillSwitchOut:
+        was_engaged = user_id in self._engaged
+        if engaged:
+            self._engaged.add(user_id)  # before any await: new dispatches stop at once
+        try:
+            out = await self._set_kill_switch(
+                user_id,
+                engaged=engaged,
+                revision=revision,
+                updated_by=updated_by,
+                reason=reason,
+            )
+        except BaseException:
+            if not was_engaged:
+                self._engaged.discard(user_id)  # the change did not commit
+            raise
+        if not engaged:
+            self._engaged.discard(user_id)
+        return out
+
+    async def _set_kill_switch(
+        self,
+        user_id: uuid.UUID,
+        *,
+        engaged: bool,
+        revision: int,
+        updated_by: str,
+        reason: str | None,
     ) -> KillSwitchOut:
         now = self._clock()
         async with self._sessions() as db, db.begin():
@@ -412,7 +444,11 @@ class LiveOrderService:
         if kill is not None and kill.engaged:
             await self._record_outcome(row.id, "rejected", None, code="KILL_SWITCH_ENGAGED")
             raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
-        # Last check, after every await here, so nothing slow sits between it and place().
+        # Last checks, after every await here, with no await before place() starts.
+        engaged_now = row.user_id in self._engaged
+        if engaged_now:
+            await self._record_outcome(row.id, "rejected", None, code="KILL_SWITCH_ENGAGED")
+            raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
         if self._clock() >= row.dispatch_deadline:
             await self._record_outcome(row.id, "rejected", None, code="DISPATCH_EXPIRED")
             raise _error(

@@ -621,6 +621,37 @@ def test_arming_ending_during_the_kill_switch_read_blocks_dispatch(
     assert broker.place_calls == 0
 
 
+def test_an_engage_in_progress_stops_a_dispatch_before_it_commits(
+    live: Callable[..., LiveSetup],
+) -> None:
+    _browser, broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    owner, body = _owner(), LimitOrderIn(**order())
+    original = service._set_kill_switch
+    commit_held = asyncio.Event()
+
+    async def slow_engage(*args: Any, **kwargs: Any) -> Any:
+        await commit_held.wait()  # the engage has begun but has not committed
+        return await original(*args, **kwargs)
+
+    service._set_kill_switch = slow_engage
+
+    async def scenario() -> int:
+        engage = asyncio.create_task(service.set_kill_switch(owner, engaged=True, revision=0))
+        await asyncio.sleep(0)  # let the engage start; the database still says released
+        try:
+            await service.submit(owner, uuid.uuid4(), body)
+            status = 0
+        except Exception as exc:
+            status = getattr(exc, "status_code", -1)
+        commit_held.set()
+        await engage
+        return status
+
+    assert client.portal.call(scenario) == 403  # type: ignore[union-attr]
+    assert broker.place_calls == 0
+
+
 def test_a_late_definitive_rejection_settles_an_unknown_order(
     live: Callable[..., LiveSetup],
 ) -> None:

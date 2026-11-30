@@ -166,9 +166,11 @@ class LiveProbeService:
         )
         try:
             result = await self._orders._submit(user_id, buy_key, order, probe=probe, t_start=t0)
-        except ApiError:
-            # Refused after the reservation but before anything was sent: no position.
-            await self._refuse(key)
+        except ApiError as exc:
+            # A dispatch-time refusal means this request reserved the probe and nothing
+            # was sent. A conflict means another request owns the probe: leave it alone.
+            if exc.code != "IDEMPOTENCY_CONFLICT":
+                await self._refuse(key)
             raise
         if result.marks is None:
             # A concurrent start with this key created the probe and owns its run.
@@ -202,6 +204,7 @@ class LiveProbeService:
                         LiveSubmission.id == uuid.uuid5(probe_id, "buy"),
                         LiveSubmission.probe_id == probe_id,
                         LiveSubmission.state == "rejected",
+                        LiveSubmission.rejection_code.in_(_DISPATCH_REFUSALS),
                     )
                 )
             ).first()
@@ -534,6 +537,8 @@ class LiveProbeService:
                 logger.exception("live_probe_recovery_retry_failed")
                 delay = min(delay * 2, 30.0)
 
+
+_DISPATCH_REFUSALS = ("KILL_SWITCH_ENGAGED", "RISK_BLOCKED", "DISPATCH_EXPIRED")
 
 _CANCEL_CODES = {
     "buying": "BUY_OUTCOME_UNKNOWN",

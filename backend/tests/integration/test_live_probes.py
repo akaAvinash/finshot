@@ -666,3 +666,20 @@ def test_a_lost_same_key_race_never_refuses_the_winning_probe(
     probe_id = first.json()["probeId"]
     assert browser.get(f"{PROBES}/{probe_id}").json()["state"] in ACTIVE
     assert broker.place_calls == 1
+
+
+def test_a_broker_rejected_buy_is_never_refused_by_a_losing_request(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, _, client = setup(live)
+    _, probes, _ = hooked(client)
+    _gate(client)
+    probe_id = start(browser).json()["probeId"]
+    db_rows(
+        DB_URL or "",
+        "UPDATE live_submissions SET state = 'rejected', rejection_code = 'BROKER_REJECTED',"
+        " broker_order_id = NULL",
+    )
+    db_rows(DB_URL or "", "UPDATE live_probes SET state = 'buying'")
+    client.portal.call(probes._refuse, uuid.UUID(probe_id))  # type: ignore[union-attr]
+    assert browser.get(f"{PROBES}/{probe_id}").json()["state"] == "buying"

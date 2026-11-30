@@ -132,6 +132,7 @@ class LiveOrderService:
         # other) and owners whose engage this process has committed.
         self._engaging: dict[uuid.UUID, int] = {}
         self._engaged: set[uuid.UUID] = set()
+        self._kill_rev: dict[uuid.UUID, int] = {}  # newest revision applied to _engaged
 
     # --- helpers -------------------------------------------------------------
     def require_enabled(self) -> None:
@@ -237,10 +238,13 @@ class LiveOrderService:
                     self._engaging[user_id] = left
                 else:
                     del self._engaging[user_id]
-        if engaged:
-            self._engaged.add(user_id)
-        else:
-            self._engaged.discard(user_id)
+        # Apply in database revision order: a slower earlier call must not undo a newer one.
+        if out.revision >= self._kill_rev.get(user_id, -1):
+            self._kill_rev[user_id] = out.revision
+            if out.engaged:
+                self._engaged.add(user_id)
+            else:
+                self._engaged.discard(user_id)
         return out
 
     async def _set_kill_switch(

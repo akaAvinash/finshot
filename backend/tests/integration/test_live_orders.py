@@ -728,6 +728,41 @@ def test_a_failed_engage_does_not_clear_an_overlapping_engage(
     assert broker.place_calls == 0
 
 
+def test_a_slow_release_cannot_undo_a_newer_engage(
+    live: Callable[..., LiveSetup],
+) -> None:
+    _browser, _broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    owner = _owner()
+    original = service._set_kill_switch
+    hold = asyncio.Event()
+
+    async def slow_release(*args: Any, **kwargs: Any) -> Any:
+        out = await original(*args, **kwargs)  # the release commits first
+        if not kwargs["engaged"]:
+            await hold.wait()  # ...then stalls during its own cleanup
+        return out
+
+    service._set_kill_switch = slow_release
+
+    async def scenario() -> bool:
+        first = await service.set_kill_switch(owner, engaged=True, revision=0)
+        release = asyncio.create_task(
+            service.set_kill_switch(owner, engaged=False, revision=first.revision)
+        )
+        for _ in range(200):  # wait until the release has committed
+            await asyncio.sleep(0.01)
+            if (await service.get_kill_switch(owner)).revision > first.revision:
+                break
+        latest = (await service.get_kill_switch(owner)).revision
+        await service.set_kill_switch(owner, engaged=True, revision=latest)
+        hold.set()
+        await release
+        return owner in service._engaged
+
+    assert client.portal.call(scenario) is True  # type: ignore[union-attr]
+
+
 def test_a_late_definitive_rejection_settles_an_unknown_order(
     live: Callable[..., LiveSetup],
 ) -> None:

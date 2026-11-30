@@ -181,11 +181,13 @@ def create_app(
         app.state.live_probes = LiveProbeService(app.state.live_orders)
         if settings.live_orders_enabled:
             # A restart ends every in-flight probe: its position may be open.
+            boot_time = clock()
             try:
-                if await app.state.live_probes.recover():
+                if await app.state.live_probes.recover(boot_time):
                     logger.error("live_probes_ended_by_restart")
-            except Exception:  # never block startup; the kill switch and lookups still work
+            except Exception:  # never block startup; recovery keeps retrying in the background
                 logger.exception("live_probe_recovery_failed")
+                app.state.live_probes.retry_recovery(boot_time)
         app.state.market_stream = None
         if settings.market_stream_enabled:
             app.state.market_stream = MarketStreamHub(

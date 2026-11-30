@@ -548,3 +548,93 @@ def test_probes_are_owner_only_and_need_step_up(
     assert anon.get(f"{PROBES}/{uuid.uuid4()}").status_code == 401
     assert browser.get(f"{PROBES}/{uuid.uuid4()}").status_code == 404
     assert browser.get(f"{PROBES}/not-a-uuid").status_code == 400
+
+
+def test_probe_routes_reject_non_owners_missing_csrf_and_missing_step_up(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, broker, _ = live(live_orders_owner_user_id=str(uuid.uuid4()))
+    denied = start(browser)
+    assert (denied.status_code, code(denied)) == (403, "LIVE_ORDERS_ACCESS_DENIED")
+    assert browser.get(f"{PROBES}/{uuid.uuid4()}").status_code == 403
+    assert broker.place_calls == 0
+
+    browser, broker, _ = setup(live)
+    no_csrf = browser.send(
+        "POST",
+        PROBES,
+        headers={"Idempotency-Key": str(uuid.uuid4()), "Origin": "https://testserver"},
+        json=body(),
+    )
+    assert code(no_csrf) == "CSRF_FAILED"
+    db_rows(DB_URL or "", "UPDATE sessions SET step_up_until = NULL")
+    assert code(start(browser)) == "STEP_UP_REQUIRED"
+    assert broker.place_calls == 0
+
+
+def test_an_ordinary_order_is_position_reserved_even_with_the_arming_used_up(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, _, client = live()
+    assert arm(browser, orders=2).status_code == 200  # the probe takes both
+    _gate(client)
+    assert start(browser).status_code == 202
+    other = submit(browser, order(product="MIS"))
+    assert (other.status_code, code(other)) == (409, "LIVE_POSITION_RESERVED")
+
+
+def test_a_window_that_shrinks_while_the_buy_waits_refuses_the_buy(
+    live: Callable[..., LiveSetup],  # noqa: F811
+    clock: FakeClock,
+) -> None:
+    browser, broker, _ = live()
+    assert arm(browser, seconds=200).status_code == 200
+    original = broker.quote
+    waited = {"once": False}
+
+    async def slow_quote(instrument_id: str) -> Any:
+        if not waited["once"]:
+            waited["once"] = True
+            clock.advance(150)  # 50 s of arming left, but the probe needs 10 s + 60 s
+        return await original(instrument_id)
+
+    broker.quote = slow_quote  # type: ignore[method-assign]
+    refused = start(browser, body(holdSeconds=10))
+    assert (refused.status_code, code(refused)) == (403, "OUTSIDE_TRADING_WINDOW")
+    assert broker.place_calls == 0
+
+
+def test_a_failed_startup_recovery_keeps_retrying_until_the_probe_ends(
+    live: Callable[..., LiveSetup],  # noqa: F811
+    clock: FakeClock,
+) -> None:
+    browser, broker, client = setup(live)
+    _, probes, alerts = hooked(client)
+    _gate(client)
+    probe_id = start(browser).json()["probeId"]
+    for _ in range(100):
+        if browser.get(f"{PROBES}/{probe_id}").json()["state"] == "holding":
+            break
+        time.sleep(0.05)
+    real = probes.recover
+    calls: list[int] = []
+
+    async def flaky(before: Any = None) -> int:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("database unavailable")
+        return await real(before)  # type: ignore[no-any-return]
+
+    probes.recover = flaky
+    boot = clock()
+    client.portal.call(lambda: probes.retry_recovery(boot))  # type: ignore[union-attr]
+    for _ in range(120):
+        got = browser.get(f"{PROBES}/{probe_id}").json()
+        if got["state"] == "exit_failed":
+            break
+        time.sleep(0.1)
+    assert got["state"] == "exit_failed"
+    assert len(calls) >= 2
+    assert kill_state(browser)["engaged"] is True
+    assert alerts.names == ["PROBE_EXIT_FAILED"]
+    assert broker.place_calls == 1

@@ -466,7 +466,12 @@ class LiveOrderService:
 
         t_reserved = time.perf_counter_ns()
         if exit_probe_id is None:
-            await self._check_dispatch(row, reserved)
+            if probe is None:
+                await self._check_dispatch(row, reserved)
+            else:
+                await self._check_dispatch(
+                    row, reserved, min_room=probe.hold_seconds + PROBE_WINDOW_MARGIN_SECONDS
+                )
 
         t_send = time.perf_counter_ns()
         outcome: str
@@ -507,7 +512,9 @@ class LiveOrderService:
             marks=(t_start, t_reserved, t_send, t_reply),
         )
 
-    async def _check_dispatch(self, row: LiveSubmission, reserved: tuple[int, datetime]) -> None:
+    async def _check_dispatch(
+        self, row: LiveSubmission, reserved: tuple[int, datetime], min_room: float = 0
+    ) -> None:
         """Recheck authorization immediately before the broker call.
 
         The reservation can have waited on a lock or the quote, and a kill switch
@@ -543,7 +550,8 @@ class LiveOrderService:
         ):
             await self._record_outcome(row.id, "rejected", None, code="KILL_SWITCH_ENGAGED")
             raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
-        if self._clock() >= row.dispatch_deadline:
+        room = (row.dispatch_deadline - self._clock()).total_seconds()
+        if room <= 0 or room < min_room:
             await self._record_outcome(row.id, "rejected", None, code="DISPATCH_EXPIRED")
             raise _error(
                 403, "OUTSIDE_TRADING_WINDOW", "Arming or the trading window ended; not sent."
@@ -615,7 +623,6 @@ class LiveOrderService:
             or not arming.active
             or arming.expires_at <= now
             or arming.instrument_id != order.instrument_id
-            or arming.orders_remaining < (2 if probe is not None else 1)
         ):
             raise _error(403, "LIVE_ORDERS_NOT_ARMED", "Arm live orders for this instrument first.")
         reserved_by = (
@@ -636,6 +643,8 @@ class LiveOrderService:
                 "LIVE_POSITION_RESERVED",
                 "A latency probe holds this instrument; wait for it to finish.",
             )
+        if arming.orders_remaining < (2 if probe is not None else 1):
+            raise _error(403, "LIVE_ORDERS_NOT_ARMED", "Arm live orders for this instrument first.")
         start, end = self._window(now)
         if not start <= now < end:
             raise _error(

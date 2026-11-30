@@ -21,6 +21,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime
 
 import structlog
 from sqlalchemy import select, update
@@ -480,20 +481,37 @@ class LiveProbeService:
         self._alert("KILL_SWITCH_ENGAGE_FAILED", {"user_id": str(user_id)})
 
     # --- startup ------------------------------------------------------------------------
-    async def recover(self) -> int:
+    async def recover(self, before: datetime | None = None) -> int:
         """A restart ends every in-flight probe: its position may be open, so each
-        ends as exit_failed with the kill switch engaged and the owner alerted."""
+        ends as exit_failed with the kill switch engaged and the owner alerted.
+        `before` limits this to probes created before that boot time."""
+        query = select(LiveProbe.id, LiveProbe.user_id, LiveProbe.state).where(
+            LiveProbe.state.in_(PROBE_ACTIVE_STATES)
+        )
+        if before is not None:
+            query = query.where(LiveProbe.created_at <= before)
         async with self._sessions() as db:
-            rows = (
-                await db.execute(
-                    select(LiveProbe.id, LiveProbe.user_id, LiveProbe.state).where(
-                        LiveProbe.state.in_(PROBE_ACTIVE_STATES)
-                    )
-                )
-            ).all()
+            rows = (await db.execute(query)).all()
         for probe_id, user_id, state in rows:
             await self._fail(user_id, probe_id, _CANCEL_CODES.get(state))
         return len(rows)
+
+    def retry_recovery(self, before: datetime) -> None:
+        """Keep recovering in the background, with bounded backoff, until it works."""
+        task = asyncio.create_task(self._recover_until_done(before))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _recover_until_done(self, before: datetime) -> None:
+        delay = 1.0
+        while True:
+            await asyncio.sleep(delay)
+            try:
+                await self.recover(before)
+                return
+            except Exception:
+                logger.exception("live_probe_recovery_retry_failed")
+                delay = min(delay * 2, 30.0)
 
 
 _CANCEL_CODES = {

@@ -459,6 +459,19 @@ paths:
         alerted. If the position cannot be read, the probe ends as
         `exit_failed` (EXIT_NOT_DISPATCHED) the same way.
 
+        Kite has no order that sells only if a position exists, so an
+        outside order that closes the position between that read and the
+        broker's handling of the sell cannot be prevented. The contract
+        keeps that window to one read followed immediately by the dispatch
+        and detects the result: when the sell completes, the server reads
+        the net position again. If it is below zero, or differs from the
+        position read minus the sold quantity, the probe ends as
+        `exit_failed` (POSITION_MISMATCH), the server engages the kill
+        switch, and alerts the owner with the quantity so they can cover
+        the short by hand. The server never sends a covering buy
+        automatically. If that second read fails, the probe ends the same
+        way (POSITION_MISMATCH).
+
         When the buy ends with `filledQuantity` above zero (complete, or IOC
         partly filled then cancelled), the probe waits `holdSeconds`, then
         sends one limit IOC sell of exactly that filled quantity at the best
@@ -475,11 +488,17 @@ paths:
         Unknown buy outcome: while the buy outcome is unknown the probe is
         `reconciling` and never sends a second buy. The server reconciles
         against the broker order book by account, tag and dispatch time for
-        up to 60 seconds. A positive filled quantity moves the probe to
-        `holding` for exactly that quantity, and the same hold, position
-        check and sell path applies, with the hold counted from the moment
-        the fill is reconciled. A zero fill ends the probe as `not_filled`.
-        If the outcome is still unknown after 60 seconds, the probe ends as
+        up to 60 seconds. An unambiguous match is not final until the buy
+        reaches a terminal exchange status (complete, cancelled or
+        rejected), so the probe stays `reconciling` while the match is open,
+        including when it is open with zero fill or partly filled. The
+        terminal status's `filledQuantity` then decides: above zero moves
+        the probe to `holding` for exactly that quantity, and the same
+        hold, position check and sell path applies, with the hold counted
+        from the moment the terminal status is reconciled; zero ends the
+        probe as `not_filled`. If no terminal status is known after 60
+        seconds (the outcome is unknown or the match is still open), the
+        probe ends as
         `exit_failed` (BUY_OUTCOME_UNKNOWN), the server engages the kill
         switch and alerts the owner to check Kite. Reconciliation continues
         and the submission keeps updating. If it later finds a positive
@@ -888,11 +907,19 @@ x-verification:
     probe ends exit_failed with the kill switch engaged and the owner
     alerted, and no sell is retried. An ordinary order on the probe's
     instrument and product during the hold returns 409
-    LIVE_POSITION_RESERVED. Unknown buy outcome: the probe is reconciling
-    and sends no second buy; a reconciled positive fill holds and sells
-    that quantity; a zero fill ends not_filled; still unknown after 60
-    seconds ends exit_failed with BUY_OUTCOME_UNKNOWN, and a fill found
-    later alerts the owner without an automatic sell.
+    LIVE_POSITION_RESERVED. Position race: an outside sell closes the
+    position after the position read and before the broker handles the
+    sell; the post-sell position read is below zero or differs from the
+    expected value, so the probe ends exit_failed (POSITION_MISMATCH) with
+    the kill switch engaged, the owner alerted with the quantity, and no
+    covering buy sent. Unknown buy outcome: the probe is reconciling and
+    sends no second buy; it keeps reconciling while the matched buy is
+    open (open with zero fill, or partly filled) and decides only on the
+    terminal status, so an open zero-fill buy that later completes holds
+    and sells that quantity; a terminal zero fill ends not_filled; no
+    terminal status after 60 seconds ends exit_failed with
+    BUY_OUTCOME_UNKNOWN, and a fill found later alerts the owner without
+    an automatic sell.
     Report p50 and p95 of appUs over at least 1,000 mock probes.
   live-pilot: |
     Two separately approved steps, each needing the owner's written approval

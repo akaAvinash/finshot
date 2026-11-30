@@ -628,13 +628,15 @@ paths:
 
         **Access.** The session must belong to the account configured as the
         market owner, with its authenticator set up, as for the market stream.
-        **Order of checks.** When the owner market feed is disabled the route
-        is not served, so every caller, a tester session included, gets
-        `404 NOT_FOUND`. Otherwise: `401 UNAUTHENTICATED` without a valid
-        session; `403 TESTER_ACCESS_DENIED` for a tester session; `403
-        MARKET_OWNER_FORBIDDEN` for another account or a session pending
-        authenticator setup; `400 INVALID_REQUEST` for bad parameters; then
-        `503 MARKET_DATA_UNAVAILABLE` when the upstream source fails.
+        **Order of checks.** (1) A tester session answers
+        `403 TESTER_ACCESS_DENIED` first, as for every operation outside
+        `x-tester-allowed-operations`, whether or not the owner feed is
+        enabled. (2) While the owner market feed is disabled, every other
+        caller gets `404 NOT_FOUND`. (3) `401 UNAUTHENTICATED` without a valid
+        session. (4) `403 MARKET_OWNER_FORBIDDEN` for another account or a
+        session pending authenticator setup. (5) `400 INVALID_REQUEST` for bad
+        parameters. (6) `503 MARKET_DATA_UNAVAILABLE` when the upstream source
+        fails.
 
         **Batch.** `instrumentIds` holds 1 to 100 distinct ids, comma
         separated. Ids that are valid but unknown to the server's instrument

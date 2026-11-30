@@ -91,7 +91,7 @@ def test_a_definitely_refused_buy_ends_the_probe_with_nothing_held(
     response = start(browser)
     assert response.status_code == 202, response.text
     done = finish(browser, response.json()["probeId"])
-    assert done["state"] == "refused"
+    assert done["state"] == "not_filled"
     assert len([r for r in fake.requests if r[0] == "POST"]) == 1  # no resend, no sell
     assert not fake.positions.get(("SBIN", "MIS"))
 

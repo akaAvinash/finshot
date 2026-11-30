@@ -596,6 +596,31 @@ def test_arming_ending_during_the_quote_wait_blocks_dispatch(
     assert broker.place_calls == 0
 
 
+def test_arming_ending_during_the_kill_switch_read_blocks_dispatch(
+    live: Callable[..., LiveSetup], clock: FakeClock
+) -> None:
+    browser, broker, client = live()
+    assert arm(browser, seconds=60).status_code == 200
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    original_check, original_sessions = service._check_dispatch, service._sessions
+    armed = {"on": False}
+
+    def sessions() -> Any:
+        if armed["on"]:
+            armed["on"] = False
+            clock.advance(61)  # arming ends while the kill switch is being read
+        return original_sessions()
+
+    async def check(row: Any) -> None:
+        armed["on"] = True
+        await original_check(row)
+
+    service._sessions, service._check_dispatch = sessions, check
+    response = submit(browser)
+    assert (response.status_code, code(response)) == (403, "OUTSIDE_TRADING_WINDOW")
+    assert broker.place_calls == 0
+
+
 def test_a_late_definitive_rejection_settles_an_unknown_order(
     live: Callable[..., LiveSetup],
 ) -> None:

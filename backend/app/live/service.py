@@ -407,16 +407,17 @@ class LiveOrderService:
         The reservation can have waited on a lock or the quote, and a kill switch
         can engage after it committed. Either way the order is stored as rejected
         (never sent); its arming allowance is not returned."""
-        if self._clock() >= row.dispatch_deadline:
-            await self._record_outcome(row.id, "rejected", None, code="DISPATCH_EXPIRED")
-            raise _error(
-                403, "OUTSIDE_TRADING_WINDOW", "Arming or the trading window ended; not sent."
-            )
         async with self._sessions() as db:
             kill = await db.get(LiveKillSwitch, row.user_id)
         if kill is not None and kill.engaged:
             await self._record_outcome(row.id, "rejected", None, code="KILL_SWITCH_ENGAGED")
             raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
+        # Last check, after every await here, so nothing slow sits between it and place().
+        if self._clock() >= row.dispatch_deadline:
+            await self._record_outcome(row.id, "rejected", None, code="DISPATCH_EXPIRED")
+            raise _error(
+                403, "OUTSIDE_TRADING_WINDOW", "Arming or the trading window ended; not sent."
+            )
 
     async def _require_fresh_quote(self, order: LimitOrderIn) -> None:
         if not self._allowed(order.instrument_id):

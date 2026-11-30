@@ -46,6 +46,7 @@ from app.core.middleware import (
 )
 from app.db.session import create_engine, create_session_factory
 from app.live.broker import OrderBroker
+from app.live.probe import LiveProbeService
 from app.live.service import LiveOrderService
 from app.live.simulated import SimulatedBroker
 from app.market.demo import DemoMarketDataProvider
@@ -177,6 +178,14 @@ def create_app(
             broker=live_broker or _build_live_broker(settings, clock),
             clock=clock,
         )
+        app.state.live_probes = LiveProbeService(app.state.live_orders)
+        if settings.live_orders_enabled:
+            # A restart ends every in-flight probe: its position may be open.
+            try:
+                if await app.state.live_probes.recover():
+                    logger.error("live_probes_ended_by_restart")
+            except Exception:  # never block startup; the kill switch and lookups still work
+                logger.exception("live_probe_recovery_failed")
         app.state.market_stream = None
         if settings.market_stream_enabled:
             app.state.market_stream = MarketStreamHub(

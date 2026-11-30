@@ -65,3 +65,49 @@ class KillSwitchOut(_Wire):
     updated_at: datetime
     updated_by: Literal["owner", "system"]
     reason: str | None = None
+
+
+class LatencyProbeIn(_Wire):
+    instrument_id: str = Field(pattern=INSTRUMENT_ID_PATTERN)
+    quantity: int = Field(ge=1)
+    product: Literal["MIS"]
+    max_buy_price_paise: int = Field(ge=1)
+    hold_seconds: int = Field(ge=0, le=900)
+
+
+class ProbeTimingsOut(_Wire):
+    """Monotonic durations in microseconds, each present once both marks exist."""
+
+    app_us: int | None = None
+    reservation_us: int | None = None
+    buy_ack_us: int | None = None
+    buy_open_us: int | None = None
+    buy_fill_us: int | None = None
+    buy_total_us: int | None = None
+    sell_ack_us: int | None = None
+    sell_fill_us: int | None = None
+    sell_total_us: int | None = None
+
+
+class LatencyProbeOut(_Wire):
+    probe_id: UUID
+    state: Literal[
+        "buying",
+        "reconciling",
+        "holding",
+        "selling",
+        "completed",
+        "not_filled",
+        "exit_failed",
+        "refused",
+    ]
+    instrument_id: str
+    quantity: int
+    hold_seconds: int
+    buy_client_order_id: UUID | None = None
+    sell_client_order_id: UUID | None = None
+    failure_code: str | None = None
+    realized_pnl_paise: int | None = None
+    timings: ProbeTimingsOut
+    created_at: datetime
+    updated_at: datetime

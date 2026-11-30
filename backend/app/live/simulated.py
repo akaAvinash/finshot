@@ -53,7 +53,9 @@ class SimulatedBroker:
     def script_place(self, *behaviours: str) -> None:
         """Queue behaviours for the next place calls: reject, timeout (the
         order reached the broker), timeout_lost (it did not), malformed (the
-        order exists but the reply has no usable ID)."""
+        order exists but the reply has no usable ID), no_fill (an IOC order with no
+        liquidity: cancelled, nothing filled), partial (an IOC order that fills all
+        but one share and cancels the rest)."""
         self._place_script.extend(behaviours)
 
     def script_cancel(self, *behaviours: str) -> None:
@@ -84,7 +86,7 @@ class SimulatedBroker:
             raise BrokerRejected("rejected")
         if behaviour == "timeout_lost":
             raise BrokerUnknown("timeout")
-        record = self._create(order)
+        record = self._create(order, behaviour)
         if behaviour == "timeout":
             raise BrokerUnknown("timeout")
         if behaviour == "malformed":
@@ -124,15 +126,19 @@ class SimulatedBroker:
         return self._positions.get((instrument_id, product), 0)
 
     # --- internals -----------------------------------------------------------
-    def _create(self, order: BrokerOrder) -> BrokerOrderRecord:
+    def _create(self, order: BrokerOrder, behaviour: str = "ok") -> BrokerOrderRecord:
         now = self._clock()
         broker_order_id = f"SIM{self._run_id}{next(self._ids):06d}"
         bid, ask = self._quotes.get(order.instrument_id, (0, 0))
         marketable = (order.side == "BUY" and ask and order.limit_price_paise >= ask) or (
             order.side == "SELL" and bid and order.limit_price_paise <= bid
         )
-        if marketable:
-            price = ask if order.side == "BUY" else bid
+        price = ask if order.side == "BUY" else bid
+        if behaviour == "no_fill":
+            state = ExchangeState(broker_order_id, "cancelled", 0, None, now)
+        elif behaviour == "partial" and marketable and order.quantity > 1:
+            state = ExchangeState(broker_order_id, "cancelled", order.quantity - 1, price, now)
+        elif marketable:
             state = ExchangeState(broker_order_id, "complete", order.quantity, price, now)
         elif order.validity == "IOC":
             state = ExchangeState(broker_order_id, "cancelled", 0, None, now)

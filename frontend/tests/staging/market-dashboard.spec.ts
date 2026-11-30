@@ -442,10 +442,23 @@ test("streams owner quotes across the Dashboard and Markets, recovers and stops 
     type: "snapshot", source: "market", session, quotes: [quote("NSE:M&M", 2880, marketSnapshot)], unknown: [],
   }));
   await expect(watchlist).toContainText("₹2,880.00");
-  await sockets[3].close({ code: 4401 });
+
+  await sockets[3].close({ code: 1000 });
+  await expect(page.getByText(/Delayed quotes/)).toBeVisible();
+  await expect(watchlist).toContainText("₹2,780.00");
+  expect(httpQuotes).toHaveLength(2);
+  await page.getByRole("button", { name: "Retry live prices" }).click();
+  await expect.poll(() => sockets.length).toBe(5);
+  expect(ids(sockets[4])).toEqual(ids(sockets[3]));
+  sockets[4].send(JSON.stringify({
+    type: "snapshot", source: "market", session, quotes: [quote("NSE:M&M", 2885, marketSnapshot)], unknown: [],
+  }));
+  await expect(watchlist).toContainText("₹2,885.00");
+  await expect(page.getByText(/Delayed quotes/)).toHaveCount(0);
+  await sockets[4].close({ code: 4401 });
   await expect(page.getByRole("heading", { name: "Your session ended" })).toBeVisible();
-  await expect(watchlist).not.toContainText("₹2,880.00");
-  expect(httpQuotes).toHaveLength(1);
+  await expect(watchlist).not.toContainText("₹2,885.00");
+  expect(httpQuotes).toHaveLength(2);
   expect(publicReads).toEqual([]);
 });
 

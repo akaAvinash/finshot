@@ -21,6 +21,7 @@ type OwnerQuoteFeed = {
   error?: string;
   now: number;
   retry: () => void;
+  retryLive?: () => void;
 };
 
 const QuoteFeedContext = createContext<OwnerQuoteFeed | undefined>(undefined);
@@ -59,6 +60,7 @@ export function OwnerQuoteProvider({ batch, denied, children }: { batch: string;
     phase, brokerSessionEnded: reason === "brokerSessionEnded",
     error: polling && fallback.result.status === "error" ? fallback.result.message : undefined,
     now, retry: polling ? fallback.retry : stream.retry,
+    retryLive: !denied && connection === "disconnected" ? stream.retry : undefined,
   };
   return <QuoteFeedContext.Provider value={value}>{children}</QuoteFeedContext.Provider>;
 }
@@ -83,8 +85,12 @@ export function OwnerQuoteNotice({ retryLabel = "Retry market quotes" }: { retry
     action={<Button asChild variant="outline"><Link href="/login">Sign in again</Link></Button>} />;
   if (feed.phase === "forbidden") return <DataState error title="Market quotes unavailable"
     description="This session cannot access the owner quote stream." />;
+  const retryLive = feed.retryLive && <Button variant="outline" size="sm" onClick={feed.retryLive}>Retry live prices</Button>;
   if (feed.error) return <DataState error title="Market quotes could not load" description={feed.error}
-    action={<Button variant="outline" onClick={feed.retry}>{retryLabel}</Button>} />;
+    action={<div className="flex flex-wrap justify-center gap-2">
+      <Button variant="outline" size="sm" onClick={feed.retry}>{retryLabel}</Button>
+      {retryLive}
+    </div>} />;
 
   const labels = {
     connecting: "Connecting to live prices…",
@@ -99,6 +105,7 @@ export function OwnerQuoteNotice({ retryLabel = "Retry market quotes" }: { retry
     <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" role="status">
       <Status tone={feed.phase === "live" ? "positive" : "neutral"} dot>{labels[feed.phase]}</Status>
       {feed.brokerSessionEnded && <Link href="/brokers" className="font-medium underline underline-offset-2">Reconnect in Brokers</Link>}
+      {retryLive}
     </div>
     {feed.data && <MarketSession session={feed.data.session} source={feed.data.source} asOf={latestOwnerQuoteAt(feed.data.quotes)} />}
   </div>;

@@ -122,6 +122,7 @@ class LiveProbeService:
         self._alert = alert or _default_alert
         self._sleep = sleep
         self._tasks: set[asyncio.Task[None]] = set()
+        self._running: set[uuid.UUID] = set()  # probes this process is supervising
         self._recovery_pending = False
 
     # --- start and read ------------------------------------------------------------
@@ -231,7 +232,13 @@ class LiveProbeService:
     ) -> None:
         task = asyncio.create_task(self._run(user_id, key, t0, marks, order, buy_state))
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._running.add(key)
+
+        def _done(finished: asyncio.Task[None]) -> None:
+            self._tasks.discard(finished)
+            self._running.discard(key)
+
+        task.add_done_callback(_done)
 
     async def _refuse(self, probe_id: uuid.UUID) -> None:
         """End a probe whose own buy was recorded as rejected at dispatch (never
@@ -563,9 +570,10 @@ class LiveProbeService:
         return False
 
     # --- startup ------------------------------------------------------------------------
-    async def recover(self) -> int:
+    async def recover(self, *, skip_running: bool = False) -> int:
         """A restart ends every in-flight probe: its position may be open, so each
-        ends as exit_failed with the kill switch engaged and the owner alerted."""
+        ends as exit_failed with the kill switch engaged and the owner alerted.
+        Background retries pass skip_running so they leave live supervised probes be."""
         async with self._sessions() as db:
             rows = (
                 await db.execute(
@@ -575,6 +583,8 @@ class LiveProbeService:
                 )
             ).all()
         for probe_id, user_id, state in rows:
+            if skip_running and probe_id in self._running:
+                continue
             await self._fail(
                 user_id, probe_id, _CANCEL_CODES.get(state), wait_for_kill_switch=False
             )
@@ -596,7 +606,7 @@ class LiveProbeService:
         while True:
             await asyncio.sleep(delay)
             try:
-                await self.recover()
+                await self.recover(skip_running=True)
                 self._recovery_pending = False
                 self._orders.entries_blocked = False
                 return

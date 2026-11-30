@@ -3,6 +3,7 @@ authorization, every exit failure and the timings."""
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from collections.abc import Callable
@@ -631,13 +632,14 @@ def test_a_failed_startup_recovery_keeps_retrying_until_the_probe_ends(
     real = probes.recover
     calls: list[int] = []
 
-    async def flaky() -> int:
+    async def flaky(**kw: Any) -> int:
         calls.append(1)
         if len(calls) == 1:
             raise RuntimeError("database unavailable")
-        return await real()  # type: ignore[no-any-return]
+        return await real(**kw)  # type: ignore[no-any-return]
 
     probes.recover = flaky
+    probes._running.clear()  # as after a restart: nothing here supervises it any more
     client.portal.call(probes.retry_recovery)  # type: ignore[union-attr]
     blocked = start(browser)  # new probes wait for recovery to finish
     assert (blocked.status_code, code(blocked)) == (403, "RISK_BLOCKED")
@@ -709,6 +711,7 @@ def test_a_failed_kill_switch_engage_keeps_the_probe_active_until_it_works(
         if browser.get(f"{PROBES}/{probe_id}").json()["state"] == "holding":
             break
         time.sleep(0.05)
+    probes._running.clear()  # as after a restart: nothing here supervises it any more
     client.portal.call(_retry_recovery, probes)
     for _ in range(100):
         got = browser.get(f"{PROBES}/{probe_id}").json()
@@ -808,6 +811,30 @@ def test_ordinary_entries_are_blocked_while_probe_recovery_is_pending(
         return "accepted"
 
     assert client.portal.call(attempt) == "403 RISK_BLOCKED"
+
+
+def test_retried_recovery_leaves_a_probe_this_process_is_supervising_alone(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, broker, client = setup(live)
+    _, probes, alerts = hooked(client)
+    during: list[bool] = []
+
+    async def action() -> None:
+        probes.retry_recovery()
+        for _ in range(100):
+            if not probes._recovery_pending:
+                break
+            await asyncio.sleep(0.05)
+        during.append(probes._recovery_pending)
+
+    _gate(client)
+    on_hold(client, action)
+    done = run(browser)
+    assert during == [False]  # recovery finished while the probe was holding
+    assert done["state"] == "completed"
+    assert broker.place_calls == 2
+    assert "PROBE_EXIT_FAILED" not in alerts.names
 
 
 def test_a_marks_write_failure_after_the_buy_still_supervises_the_exit(

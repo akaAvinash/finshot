@@ -151,7 +151,7 @@ class LiveProbeService:
         # The claimed start runs as its own task, shielded from the request: a client
         # disconnect after the buy may have gone out must not stop it before the exit
         # worker is supervised.
-        task = asyncio.create_task(self._start_claimed(user_id, key, body, digest, quote, t0))
+        task = asyncio.create_task(self._guarded_start(user_id, key, body, digest, quote, t0))
         self._starts.add(task)
 
         def _finished(done: asyncio.Task[ProbeStart]) -> None:
@@ -163,6 +163,28 @@ class LiveProbeService:
 
         task.add_done_callback(_finished)
         return await asyncio.shield(task)
+
+    async def _guarded_start(
+        self,
+        user_id: uuid.UUID,
+        key: uuid.UUID,
+        body: LatencyProbeIn,
+        digest: str,
+        quote: Quote,
+        t0: int,
+    ) -> ProbeStart:
+        try:
+            return await self._start_claimed(user_id, key, body, digest, quote, t0)
+        except asyncio.CancelledError:
+            # Only shutdown cancels this task (requests are shielded from it). The buy may
+            # have been sent with no worker yet: one best-effort attempt to end the probe,
+            # as `_run` does; if that fails, startup recovery ends it.
+            if key not in self._supervised:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(
+                        self._fail_if_active(user_id, key, wait_for_kill_switch=False)
+                    )
+            raise
 
     async def _start_claimed(
         self,

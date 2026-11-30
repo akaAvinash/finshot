@@ -1119,3 +1119,51 @@ def test_a_cancelled_start_request_still_ends_with_a_supervised_probe(
     done = finish(browser, str(key))
     assert done["state"] == "completed"
     assert broker.place_calls == 2  # one buy, one sell, nothing left open
+
+
+def test_shutdown_while_a_start_is_in_flight_tries_to_end_the_probe(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    """Shutdown cancels a start that may already have sent the buy and has no worker:
+    one best-effort cleanup runs for it, as it does for a worker."""
+    _, _, client = setup(live)
+    _, probes, _ = hooked(client)
+    entered: list[asyncio.Event] = []
+    cleaned: list[uuid.UUID] = []
+    real_cleanup = probes._fail_if_active
+
+    async def stuck(*_args: Any, **_kw: Any) -> Any:
+        entered[0].set()
+        await asyncio.Event().wait()
+
+    async def cleanup(user_id: uuid.UUID, probe_id: uuid.UUID, **kw: Any) -> None:
+        cleaned.append(probe_id)
+        await real_cleanup(user_id, probe_id, **kw)
+
+    probes._orders._submit = stuck
+    probes._fail_if_active = cleanup
+    key = uuid.uuid4()
+    owner = _owner()
+
+    async def scenario() -> None:
+        entered.append(asyncio.Event())
+        request = asyncio.create_task(
+            probes.start(
+                owner,
+                key,
+                LatencyProbeIn(
+                    instrument_id=SBIN,
+                    quantity=1,
+                    product="MIS",
+                    max_buy_price_paise=ASK + 50,
+                    hold_seconds=0,
+                ),
+            )
+        )
+        await entered[0].wait()
+        await probes.shutdown()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+    client.portal.call(scenario)  # type: ignore[union-attr]
+    assert cleaned == [key]

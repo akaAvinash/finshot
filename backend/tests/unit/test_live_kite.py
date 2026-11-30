@@ -364,6 +364,17 @@ async def test_a_different_kite_user_blocks_orders(tmp_path: Path) -> None:
     assert not fake.orders
 
 
+async def test_a_token_swapped_after_the_check_is_not_used_for_orders(tmp_path: Path) -> None:
+    broker, fake = await _verified_broker(tmp_path, "AB1234")
+    await broker.verify_account()
+    (tmp_path / "token").write_text("another-accounts-token")
+    with pytest.raises(BrokerRejected):
+        await broker.place(order())
+    assert not fake.orders
+    await broker.verify_account()  # the new token is checked before it can place orders
+    assert (await broker.place(order())).broker_order_id in fake.orders
+
+
 async def test_a_stale_account_check_blocks_orders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -135,6 +135,7 @@ class KiteOrderBroker:
         # token belongs to this Kite user (so a wrong account's token is never used).
         self._expected_user_id = expected_user_id
         self._account_ok_at: float | None = None
+        self._verified_token: str | None = None
         self._account_wrong = False
         self._token_file = Path(token_file)
         self._clock = clock
@@ -180,7 +181,8 @@ class KiteOrderBroker:
         """Read /user/profile; remember whether it is the expected Kite user. Returns the
         user id (None when unreadable). A wrong id blocks orders until a later check
         shows the right one."""
-        body = await self._send("GET", "/user/profile")
+        token = self._read_token()  # the check and the later order use this exact token
+        body = await self._send("GET", "/user/profile", token=token)
         data = body.get("data") if isinstance(body, dict) else None
         user_id = data.get("user_id") if isinstance(data, dict) else None
         if not isinstance(user_id, str) or not user_id:
@@ -190,27 +192,33 @@ class KiteOrderBroker:
         if user_id == self._expected_user_id:
             self._account_wrong = False
             self._account_ok_at = time.monotonic()
+            self._verified_token = token
         else:
             self._account_wrong = True
             self._account_ok_at = None
+            self._verified_token = None
         return user_id
 
-    def _require_account(self) -> None:
+    def _require_account(self, token: str) -> None:
         if self._expected_user_id is None:
             return
         fresh = (
             self._account_ok_at is not None
             and time.monotonic() - self._account_ok_at <= ACCOUNT_CHECK_MAX_AGE_SECONDS
         )
-        if self._account_wrong or not fresh:
+        if self._account_wrong or not fresh or token != self._verified_token:
             raise BrokerRejected("the Kite account is not verified")
 
     # --- OrderBroker ---------------------------------------------------------
     async def place(self, order: BrokerOrder) -> Placed:
         if order.product != "MIS" or order.validity != "IOC":
             raise BrokerRejected("the Kite adapter sends MIS IOC orders only")
-        self._require_account()
         exchange, symbol = _tradingsymbol(order.instrument_id)
+        try:
+            token = self._read_token()
+        except _NotSent:
+            raise BrokerRejected("no usable access token") from None
+        self._require_account(token)
         form = {
             "exchange": exchange,
             "tradingsymbol": symbol,
@@ -222,7 +230,9 @@ class KiteOrderBroker:
             "validity": order.validity,
             "tag": order.tag,
         }
-        body = await self._send("POST", "/orders/regular", data=form, definite_on_4xx=True)
+        body = await self._send(
+            "POST", "/orders/regular", data=form, definite_on_4xx=True, token=token
+        )
         order_id = (body.get("data") or {}).get("order_id") if isinstance(body, dict) else None
         if not isinstance(order_id, str) or not order_id:
             raise BrokerUnknown("no usable order id")
@@ -342,13 +352,17 @@ class KiteOrderBroker:
         )
 
     # --- transport -----------------------------------------------------------
-    def _headers(self) -> dict[str, str]:
+    def _read_token(self) -> str:
         try:
             token = self._token_file.read_text().strip()
         except OSError:
             raise _NotSent("access token file unreadable") from None
         if not token:
             raise _NotSent("access token file empty")
+        return token
+
+    def _headers(self, token: str | None = None) -> dict[str, str]:
+        token = token if token is not None else self._read_token()
         return {"X-Kite-Version": "3", "Authorization": f"token {self._api_key}:{token}"}
 
     async def _send(
@@ -359,11 +373,12 @@ class KiteOrderBroker:
         params: dict[str, str] | None = None,
         data: dict[str, str] | None = None,
         definite_on_4xx: bool = False,
+        token: str | None = None,
     ) -> dict[str, Any]:
         """One request. Reads never produce a definite refusal; for writes and
         order lookups a 4xx JSON error means Kite did not take the request."""
         try:
-            response = await self._request(method, path, params=params, data=data)
+            response = await self._request(method, path, params=params, data=data, token=token)
         except (httpx.HTTPError, OSError):
             raise BrokerUnknown("transport error") from None
         if response.status_code == 429:
@@ -397,8 +412,9 @@ class KiteOrderBroker:
         *,
         params: dict[str, str] | None = None,
         data: dict[str, str] | None = None,
+        token: str | None = None,
     ) -> httpx.Response:
-        headers = self._headers()
+        headers = self._headers(token)
         if method == "GET":
             await self._pace(path)
         return await self._http.request(method, path, params=params, data=data, headers=headers)

@@ -100,6 +100,25 @@ class MarketOverview(_Wire):
     quotes: list[InstrumentQuote]
 
 
+class OwnerQuote(InstrumentQuote):
+    """A quote with the exchange timestamp it was struck at (owner routes)."""
+
+    as_of: UtcDateTime
+
+
+class OwnerQuotes(_Wire):
+    source: Literal["market"] = "market"
+    session: MarketSession
+    quotes: list[OwnerQuote] = Field(max_length=100)
+    unknown: list[InstrumentId] = Field(max_length=100)
+
+
+class OwnerInstrumentList(_Wire):
+    source: Literal["market"] = "market"
+    instruments: list[Instrument] = Field(max_length=50)
+    truncated: bool
+
+
 class MarketCandle(_Wire):
     time: UtcDateTime
     open: Price

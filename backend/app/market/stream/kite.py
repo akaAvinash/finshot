@@ -22,7 +22,7 @@ import io
 import json
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -33,7 +33,14 @@ import structlog
 from pydantic import SecretStr, ValidationError
 from websockets.asyncio.client import connect
 
-from app.market.schemas import MarketCandle, Timeframe
+from app.market.owner import (
+    CatalogEntry,
+    build_catalog,
+    current_session,
+    quote_from_row,
+    search_catalog,
+)
+from app.market.schemas import Instrument, MarketCandle, OwnerQuote, OwnerQuotes, Timeframe
 from app.market.stream.source import HISTORY_SESSIONS, SourceUnavailableError, Subscriptions
 from app.market.stream.ticks import IST, Tick, session_day, session_open
 
@@ -57,6 +64,11 @@ KITE_SYMBOLS: dict[str, str] = {
     "NSE:ICICIBANK": "ICICIBANK",
     "NSE:BHARTIARTL": "BHARTIARTL",
     "NSE:ITC": "ITC",
+}
+
+# Trading symbol to the id the app already uses ("NIFTY BANK" is NSE:BANKNIFTY).
+_CANONICAL_IDS: dict[str, str] = {
+    symbol: instrument_id for instrument_id, symbol in KITE_SYMBOLS.items()
 }
 
 _INTERVALS: dict[Timeframe, str] = {
@@ -211,6 +223,8 @@ class KiteTickSource:
         self._clock = clock
         self._http = http or httpx.AsyncClient(timeout=10.0)
         self._tokens: dict[str, int] = {}
+        self._catalog: list[CatalogEntry] = []
+        self._catalog_by_id: dict[str, CatalogEntry] = {}
         self._ids_by_token: dict[int, str] = {}
         self._tokens_day: date | None = None
         self._index_ids = {"NSE:NIFTY50", "NSE:BANKNIFTY", "NSE:FINNIFTY", "NSE:INDIAVIX"}
@@ -237,7 +251,9 @@ class KiteTickSource:
         key = self._api_key.get_secret_value()
         return {"X-Kite-Version": "3", "Authorization": f"token {key}:{self._access_token()}"}
 
-    async def _get(self, path: str, params: dict[str, str] | None = None) -> httpx.Response:
+    async def _get(
+        self, path: str, params: dict[str, str] | list[tuple[str, str]] | None = None
+    ) -> httpx.Response:
         # Kite allows 3 historical requests a second; keep to about that for
         # every REST call this source makes.
         async with self._pace:
@@ -263,6 +279,9 @@ class KiteTickSource:
         if self._tokens_day == today and self._tokens:
             return
         response = await self._get("/instruments/NSE")
+        # The same download feeds the owner search catalog (memory only).
+        self._catalog = build_catalog(response.text, _CANONICAL_IDS)
+        self._catalog_by_id = {entry.instrument.id: entry for entry in self._catalog}
         wanted = {symbol: instrument_id for instrument_id, symbol in KITE_SYMBOLS.items()}
         tokens: dict[str, int] = {}
         for row in csv.DictReader(io.StringIO(response.text)):
@@ -284,6 +303,46 @@ class KiteTickSource:
         self._tokens = tokens
         self._ids_by_token = {token: instrument_id for instrument_id, token in tokens.items()}
         self._tokens_day = today
+
+    # ------------------------------------------------------- owner reads
+
+    async def search_instruments(self, query: str, limit: int) -> tuple[list[Instrument], bool]:
+        await self._resolve_tokens()
+        return search_catalog(self._catalog, query, limit)
+
+    async def owner_quotes(self, instrument_ids: Sequence[str]) -> OwnerQuotes:
+        """One upstream request for the whole batch. Ids missing from the
+        catalog are reported as unknown; a known id the broker returned no
+        usable quote for is left out and logged."""
+        await self._resolve_tokens()
+        wanted: list[CatalogEntry] = []
+        unknown: list[str] = []
+        for instrument_id in instrument_ids:
+            entry = self._catalog_by_id.get(instrument_id)
+            if entry is None:
+                unknown.append(instrument_id)
+            else:
+                wanted.append(entry)
+        now = self._clock()
+        quotes: list[OwnerQuote] = []
+        if wanted:
+            response = await self._get(
+                "/quote", params=[("i", f"NSE:{entry.kite_symbol}") for entry in wanted]
+            )
+            try:
+                data = response.json().get("data", {})
+            except (ValueError, AttributeError) as exc:
+                raise SourceUnavailableError("invalid quote payload") from exc
+            if not isinstance(data, dict) or not data:
+                raise SourceUnavailableError("empty quote payload")
+            for entry in wanted:
+                row = data.get(f"NSE:{entry.kite_symbol}")
+                quote = quote_from_row(entry, row, now) if isinstance(row, dict) else None
+                if quote is None:
+                    logger.warning("kite_quote_missing", instrument=entry.instrument.id)
+                    continue
+                quotes.append(quote)
+        return OwnerQuotes(session=current_session(now), quotes=quotes, unknown=unknown)
 
     # --------------------------------------------------------------- history
 

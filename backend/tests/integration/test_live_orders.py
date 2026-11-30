@@ -659,3 +659,17 @@ def test_a_cancel_that_lost_its_claim_does_not_overwrite_the_newer_result(
     )
     rows = db_rows(DB_URL or "", "SELECT cancel_state FROM live_submissions")
     assert rows[0]["cancel_state"] == "confirmed"
+
+
+def test_a_late_definitive_rejection_resolves_a_row_marked_unknown(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    broker.script_place("timeout_lost")
+    key = uuid.uuid4()
+    assert submit(browser, key=str(key)).json()["state"] == "unknown"
+    row = client.portal.call(service._record_outcome, key, "rejected", None)  # type: ignore[union-attr]
+    assert (row.state, row.rejection_code) == ("rejected", "BROKER_REJECTED")
+    again = submit(browser, key=str(key))
+    assert (again.status_code, again.json()["state"]) == (200, "rejected")

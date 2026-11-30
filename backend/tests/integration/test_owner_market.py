@@ -155,10 +155,14 @@ def test_feed_disabled_is_404_for_everyone(
     client = make_app()  # market_stream_enabled stays false
     browser = Browser(client)
     browser.login_ready()
-    for who in (browser, client):
-        for url in (f"{QUOTES}?instrumentIds=NSE:RELIANCE", f"{SEARCH}?query=a"):
-            response = who.get(url)
-            assert response.status_code == 404 and response.json()["code"] == "NOT_FOUND"
+    urls = (f"{QUOTES}?instrumentIds=NSE:RELIANCE", f"{SEARCH}?query=a")
+    for url in urls:
+        response = browser.get(url)
+        assert response.status_code == 404 and response.json()["code"] == "NOT_FOUND"
+    client.cookies.clear()  # signed out: 404 still comes before 401
+    for url in urls:
+        response = client.get(url)
+        assert response.status_code == 404 and response.json()["code"] == "NOT_FOUND"
 
 
 def test_tester_session_is_denied_first_even_when_the_feed_is_off(signed_in: Browser) -> None:
@@ -210,6 +214,9 @@ def test_a_tester_is_denied_before_parameters_are_checked(signed_in: Browser, ur
 def test_a_disabled_feed_is_404_before_parameters_are_checked(
     make_app: Callable[..., TestClient], url: str
 ) -> None:
+    signed_out = make_app()
+    response = signed_out.get(url)
+    assert response.status_code == 404 and response.json()["code"] == "NOT_FOUND"
     browser = Browser(make_app())
     browser.login_ready()
     response = browser.get(url)

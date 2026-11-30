@@ -646,6 +646,30 @@ def test_a_late_definitive_rejection_resolves_a_row_marked_unknown(
     assert (again.status_code, again.json()["state"]) == (200, "rejected")
 
 
+def test_a_rejection_arriving_while_a_lookup_marked_the_order_unknown(
+    live: Callable[..., LiveSetup], clock: FakeClock
+) -> None:
+    _browser, broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    owner, key, body = _owner(), uuid.uuid4(), LimitOrderIn(**order())
+    broker.place_delay_seconds = 0.4
+    broker.script_place("reject")
+
+    async def scenario() -> tuple[Any, Any, Any]:
+        first = asyncio.create_task(service.submit(owner, key, body))
+        await asyncio.sleep(0.15)  # placement is in flight
+        clock.advance(31)  # past the pending grace period
+        lookup = await service.get_submission(owner, key)
+        result = await first
+        replay = await service.submit(owner, key, body)
+        return lookup, result, replay
+
+    lookup, result, replay = client.portal.call(scenario)  # type: ignore[union-attr]
+    assert lookup.state == "unknown"  # the lookup could not yet prove the order was not sent
+    assert (result.status_code, result.submission.state) == (422, "rejected")
+    assert (replay.status_code, replay.submission.state) == (200, "rejected")
+
+
 def test_a_stale_exchange_snapshot_cannot_restore_a_cancelled_order(
     live: Callable[..., LiveSetup], clock: FakeClock
 ) -> None:

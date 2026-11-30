@@ -31,7 +31,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.auth.models import AuditEvent
-from app.core.config import Settings
+from app.core.config import ALLOW_ANY_NSE, Settings
 from app.core.errors import ApiError
 from app.live.broker import (
     TERMINAL_STATUSES,
@@ -219,7 +219,12 @@ class LiveOrderService:
         )
 
     def _allowed(self, instrument_id: str) -> bool:
-        return instrument_id in self._settings.live_allowed_instruments
+        allowed = self._settings.live_allowed_instruments
+        # "NSE:*" allows any NSE instrument; the order value and quantity caps and the
+        # per-order price check still apply to every order.
+        return instrument_id in allowed or (
+            ALLOW_ANY_NSE in allowed and instrument_id.startswith("NSE:")
+        )
 
     # --- kill switch -----------------------------------------------------------
     async def get_kill_switch(self, user_id: uuid.UUID) -> KillSwitchOut:

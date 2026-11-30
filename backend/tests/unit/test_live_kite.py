@@ -472,3 +472,16 @@ async def test_reads_are_spaced_and_a_429_pauses_them_but_orders_are_not_delayed
     started = time.monotonic()
     await broker.find_by_tag("C")
     assert time.monotonic() - started >= 0.3
+
+
+def test_a_wildcard_allows_any_nse_instrument_but_nothing_else(
+    make_settings: SettingsFactory,
+) -> None:
+    from app.live.service import LiveOrderService
+
+    service = object.__new__(LiveOrderService)
+    service._settings = kite_settings(make_settings, live_allowed_instruments=["NSE:*"])
+    assert service._allowed("NSE:ETERNAL") and service._allowed(SBIN)
+    assert not service._allowed("BSE:SBIN")
+    service._settings = kite_settings(make_settings, live_allowed_instruments=[SBIN])
+    assert service._allowed(SBIN) and not service._allowed("NSE:ETERNAL")

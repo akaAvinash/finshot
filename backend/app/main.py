@@ -375,6 +375,8 @@ def _build_live_broker(settings: Settings, clock: Clock) -> OrderBroker:
         )
     broker = SimulatedBroker(clock)
     for instrument_id in settings.live_allowed_instruments:
+        if instrument_id.endswith("*"):
+            continue  # a wildcard names no single instrument to quote
         broker.set_quote(instrument_id, 10_000, 10_005)
     return broker
 

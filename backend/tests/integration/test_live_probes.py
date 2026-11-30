@@ -51,6 +51,11 @@ def start(browser: Browser, payload: dict[str, Any] | None = None, key: str | No
     return browser.send("POST", PROBES, headers=headers, json=payload or body())
 
 
+def start_with(browser: Browser, headers: dict[str, str]) -> Any:
+    headers = headers | {"Idempotency-Key": str(uuid.uuid4())}
+    return browser.send("POST", PROBES, headers=headers, json=body())
+
+
 def finish(browser: Browser, probe_id: str, timeout: float = 15.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while True:
@@ -503,6 +508,10 @@ def test_a_running_probe_counts_its_exit_against_the_daily_limit(
     again = arm(browser)  # 1 buy row + 1 outstanding exit used, so 1 of 3 remains
     assert again.status_code == 200
     assert again.json()["ordersRemaining"] == 1
+    # Between storing the sell id and creating the sell row, the exit is still counted.
+    db_rows(DB_URL or "", "UPDATE live_probes SET sell_client_order_id = gen_random_uuid()")
+    mid = arm(browser)
+    assert mid.status_code == 200 and mid.json()["ordersRemaining"] == 1
     client.portal.call(lambda: gate.set())  # type: ignore[union-attr]
 
 
@@ -568,6 +577,8 @@ def test_probe_routes_reject_non_owners_missing_csrf_and_missing_step_up(
         json=body(),
     )
     assert code(no_csrf) == "CSRF_FAILED"
+    wrong = start_with(browser, browser.headers(csrf="wrong"))
+    assert (wrong.status_code, code(wrong)) == (403, "CSRF_FAILED")
     db_rows(DB_URL or "", "UPDATE sessions SET step_up_until = NULL")
     assert code(start(browser)) == "STEP_UP_REQUIRED"
     assert broker.place_calls == 0
@@ -620,15 +631,16 @@ def test_a_failed_startup_recovery_keeps_retrying_until_the_probe_ends(
     real = probes.recover
     calls: list[int] = []
 
-    async def flaky(before: Any = None) -> int:
+    async def flaky() -> int:
         calls.append(1)
         if len(calls) == 1:
             raise RuntimeError("database unavailable")
-        return await real(before)  # type: ignore[no-any-return]
+        return await real()  # type: ignore[no-any-return]
 
     probes.recover = flaky
-    boot = clock()
-    client.portal.call(lambda: probes.retry_recovery(boot))  # type: ignore[union-attr]
+    client.portal.call(probes.retry_recovery)  # type: ignore[union-attr]
+    blocked = start(browser)  # new probes wait for recovery to finish
+    assert (blocked.status_code, code(blocked)) == (403, "RISK_BLOCKED")
     for _ in range(120):
         got = browser.get(f"{PROBES}/{probe_id}").json()
         if got["state"] == "exit_failed":

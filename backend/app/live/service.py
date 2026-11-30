@@ -182,14 +182,16 @@ class LiveOrderService:
                 LiveSubmission.created_at >= self._ist_day_start(now),
             )
         )
-        # A running probe's exit is already counted: its sell has no row yet.
+        # A running probe's exit is counted until its sell submission row exists.
         exits = await db.execute(
             select(func.count())
             .select_from(LiveProbe)
             .where(
                 LiveProbe.user_id == user_id,
                 LiveProbe.state.in_(PROBE_ACTIVE_STATES),
-                LiveProbe.sell_client_order_id.is_(None),
+                ~select(LiveSubmission.id)
+                .where(LiveSubmission.id == LiveProbe.sell_client_order_id)
+                .exists(),
             )
         )
         return int(result.scalar_one()) + int(exits.scalar_one())

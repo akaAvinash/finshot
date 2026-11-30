@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 
 from app.core.config import Settings
 from app.live.broker import BrokerOrder, BrokerRejected, ExchangeState
@@ -549,7 +550,7 @@ def test_arm_and_kill_switch_wait_for_the_account_lock(live: Callable[..., LiveS
     service = client.app.state.live_orders  # type: ignore[attr-defined]
     owner = _owner()
 
-    async def scenario() -> tuple[bool, bool, Any]:
+    async def scenario() -> tuple[bool, bool, Any, Any]:
         async with service._sessions() as holder, holder.begin():
             await service._lock_account(holder, owner)
             arm_task = asyncio.create_task(
@@ -558,14 +559,26 @@ def test_arm_and_kill_switch_wait_for_the_account_lock(live: Callable[..., LiveS
             kill_task = asyncio.create_task(
                 service.set_kill_switch(owner, engaged=True, revision=0)
             )
-            await asyncio.sleep(0.5)
+            waiting = text(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+            )
+            for _ in range(200):  # both sessions must be queued behind the held lock
+                if (await holder.execute(waiting)).scalar_one() >= 2:
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError("both controls never reached the account lock")
             blocked = (not arm_task.done(), not kill_task.done())
-        await asyncio.gather(arm_task, kill_task, return_exceptions=True)
-        return blocked[0], blocked[1], await service.get_arming(owner)
+        arm_result = (await asyncio.gather(arm_task, return_exceptions=True))[0]
+        await kill_task  # the kill switch must succeed whichever order they run in
+        return blocked[0], blocked[1], arm_result, await service.get_arming(owner)
 
-    arm_blocked, kill_blocked, arming = client.portal.call(scenario)  # type: ignore[union-attr]
+    arm_blocked, kill_blocked, arm_result, arming = client.portal.call(scenario)  # type: ignore[union-attr]
     assert arm_blocked and kill_blocked
+    assert arm_result is not None
     assert arming.armed is False
+    kill = client.portal.call(service.get_kill_switch, owner)  # type: ignore[union-attr]
+    assert kill.engaged is True
 
 
 def test_arming_and_engaging_the_kill_switch_overlap_safely(live: Callable[..., LiveSetup]) -> None:
@@ -718,7 +731,7 @@ def test_a_rejection_arriving_while_a_lookup_marked_the_order_unknown(
         await release.wait()  # hold placement until the lookup has run
         return await original_place(placed)
 
-    broker.place = held_place  # type: ignore[method-assign]
+    broker.place = held_place  # type: ignore[method-assign,assignment]
 
     async def scenario() -> tuple[Any, Any, Any]:
         first = asyncio.create_task(service.submit(owner, key, body))

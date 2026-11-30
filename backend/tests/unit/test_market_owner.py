@@ -286,3 +286,33 @@ async def test_the_session_is_read_after_the_upstream_request(tmp_path: Path) ->
     result = await source.owner_quotes(["NSE:RELIANCE"])
     assert result.session.status == "closed"
     assert result.session.opens_at == datetime(2026, 11, 30, 3, 45, tzinfo=UTC)
+
+
+async def test_the_stream_accepts_any_catalog_instrument_not_only_the_built_in_ones(
+    tmp_path: Path,
+) -> None:
+    source = make_source(tmp_path, [], {"data": {}})
+    assert await source.has_instrument("NSE:RELIANCE")  # built in
+    assert await source.has_instrument("NSE:BAJAJ-AUTO")  # only in the broker catalog
+    assert await source.has_instrument("NSE:NIFTYBANK") is False  # the app's id is BANKNIFTY
+    assert await source.has_instrument("NSE:NOSUCH") is False
+
+
+async def test_history_of_a_catalog_instrument_uses_its_own_token(tmp_path: Path) -> None:
+    seen: list[httpx.Request] = []
+    history = {"data": {"candles": [["2026-11-27T09:15:00+0530", 100, 110, 90, 105, 5000]]}}
+    source = make_source(tmp_path, seen, history)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/instruments/NSE":
+            return httpx.Response(200, text=CSV_TEXT)
+        return httpx.Response(200, json=history)
+
+    source._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    candles = await source.history("NSE:BAJAJ-AUTO", "1D")
+    assert len(candles) == 1 and candles[0].close == 105
+    assert any(r.url.path.startswith("/instruments/historical/5633/") for r in seen)
+    # An index from the catalog carries no volume.
+    index_candles = await source.history("NSE:NIFTY50", "1D")
+    assert index_candles[0].volume is None

@@ -17,8 +17,6 @@ layouts only; the first live connection is the owner's check."""
 from __future__ import annotations
 
 import asyncio
-import csv
-import io
 import json
 import struct
 import time
@@ -236,7 +234,12 @@ class KiteTickSource:
         self._last_quote = 0.0
 
     def instrument_ids(self) -> frozenset[str]:
-        return frozenset(KITE_SYMBOLS)
+        """The catalog ids known so far (the built-in ones before the first download)."""
+        return frozenset(self._tokens) or frozenset(KITE_SYMBOLS)
+
+    async def has_instrument(self, instrument_id: str) -> bool:
+        await self._resolve_tokens()
+        return instrument_id in self._tokens
 
     # ----------------------------------------------------------- credentials
 
@@ -289,19 +292,12 @@ class KiteTickSource:
         # The same download feeds the owner search catalog (memory only).
         self._catalog = build_catalog(response.text, _CANONICAL_IDS)
         self._catalog_by_id = {entry.instrument.id: entry for entry in self._catalog}
-        wanted = {symbol: instrument_id for instrument_id, symbol in KITE_SYMBOLS.items()}
-        tokens: dict[str, int] = {}
-        for row in csv.DictReader(io.StringIO(response.text)):
-            instrument_id = wanted.get(row.get("tradingsymbol", ""))
-            if instrument_id is None or row.get("exchange") != "NSE":
-                continue
-            is_index = row.get("segment") == "INDICES"
-            if is_index != (instrument_id in self._index_ids):
-                continue
-            try:
-                tokens[instrument_id] = int(row["instrument_token"])
-            except (KeyError, ValueError):
-                continue
+        # Every NSE equity and index the broker lists can be charted, not only
+        # the 12 built-in ones; the catalog is in memory and refreshed daily.
+        tokens = {entry.instrument.id: entry.token for entry in self._catalog}
+        self._index_ids = {
+            entry.instrument.id for entry in self._catalog if entry.instrument.kind == "index"
+        }
         missing = sorted(set(KITE_SYMBOLS) - set(tokens))
         if missing:
             logger.warning("kite_instruments_missing", instruments=missing)

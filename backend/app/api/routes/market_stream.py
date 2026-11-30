@@ -46,6 +46,7 @@ from app.market.stream.messages import (
     MarketUpdateFrame,
     wire,
 )
+from app.market.stream.source import SourceUnavailableError
 from app.market.stream.ticks import CandleBuilder, FeedState, Tick, quote_from_tick
 
 router = APIRouter(prefix="/api/v1/market", tags=["market"])
@@ -78,7 +79,7 @@ def _eligible(settings: Settings, session: SessionInfo) -> bool:
     )
 
 
-def _selection(websocket: WebSocket, hub: MarketStreamHub) -> tuple[str, Any]:
+async def _selection(websocket: WebSocket, hub: MarketStreamHub) -> tuple[str, Any]:
     items = websocket.query_params.multi_items()
     invalid = _Denied(400, "INVALID_REQUEST", "The request parameters are invalid.")
     keys = [key for key, _ in items]
@@ -89,7 +90,11 @@ def _selection(websocket: WebSocket, hub: MarketStreamHub) -> tuple[str, Any]:
     timeframe = params["timeframe"]
     if not _INSTRUMENT.fullmatch(instrument_id) or timeframe not in TIMEFRAMES:
         raise invalid
-    if instrument_id not in hub.source.instrument_ids():
+    try:
+        known = await hub.source.has_instrument(instrument_id)
+    except SourceUnavailableError:
+        raise _unavailable() from None
+    if not known:
         raise invalid
     return instrument_id, timeframe
 
@@ -199,7 +204,7 @@ async def market_stream(websocket: WebSocket) -> None:
         if not settings.market_stream_enabled or hub is None:
             raise _Denied(404, "NOT_FOUND", "API endpoint not found.")
         token = await _authorize(websocket, settings, auth)
-        instrument_id, timeframe = _selection(websocket, hub)
+        instrument_id, timeframe = await _selection(websocket, hub)
     except _Denied as denied:
         await _deny(websocket, denied)
         return

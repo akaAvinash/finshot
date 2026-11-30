@@ -19,7 +19,7 @@ from app.market.stream.source import MockTickSource, SourceUnavailableError
 from tests.integration.test_market_stream import owner_stream  # noqa: F401
 from tests.integration.test_paper import CONTRACT_PATH, check
 from tests.integration.test_tester_sign_in import client, signed_in  # noqa: F401
-from tests.support import OTHER_PHONE, PHONE, Browser, FakeClock
+from tests.support import OTHER_PHONE, PHONE, Browser
 from tests.unit.test_market_owner import CSV_TEXT, NOW, quote_row
 
 pytestmark = pytest.mark.integration
@@ -90,7 +90,7 @@ def test_owner_gets_batched_quotes_and_unknown_ids(
     assert response.headers["X-Request-ID"]
 
 
-def test_owner_searches_the_catalog(owner_stream: OwnerFactory, contract: Any) -> None:  # noqa: F811
+def test_owner_searches_the_catalog(owner_stream: OwnerFactory, contract: Any) -> None:
     _, browser, _ = owner(owner_stream)
     response = browser.get(f"{SEARCH}?query=reliance&limit=1")
     assert response.status_code == 200, response.text
@@ -112,7 +112,7 @@ def test_owner_searches_the_catalog(owner_stream: OwnerFactory, contract: Any) -
         "instrumentIds=" + ",".join(f"NSE:S{i}" for i in range(101)),
     ],
 )
-def test_bad_quote_parameters_are_400(owner_stream: OwnerFactory, query: str) -> None:  # noqa: F811
+def test_bad_quote_parameters_are_400(owner_stream: OwnerFactory, query: str) -> None:
     _, browser, _ = owner(owner_stream)
     response = browser.get(f"{QUOTES}?{query}")
     assert response.status_code == 400 and response.json()["code"] == "INVALID_REQUEST"
@@ -121,13 +121,13 @@ def test_bad_quote_parameters_are_400(owner_stream: OwnerFactory, query: str) ->
 @pytest.mark.parametrize(
     "query", ["", "query=", "query=a&limit=0", "query=a&limit=51", "query=" + "a" * 101]
 )
-def test_bad_search_parameters_are_400(owner_stream: OwnerFactory, query: str) -> None:  # noqa: F811
+def test_bad_search_parameters_are_400(owner_stream: OwnerFactory, query: str) -> None:
     _, browser, _ = owner(owner_stream)
     response = browser.get(f"{SEARCH}?{query}")
     assert response.status_code == 400 and response.json()["code"] == "INVALID_REQUEST"
 
 
-def test_signed_out_is_401(owner_stream: OwnerFactory) -> None:  # noqa: F811
+def test_signed_out_is_401(owner_stream: OwnerFactory) -> None:
     client, _, _ = owner(owner_stream)
     client.cookies.clear()
     for url in (f"{QUOTES}?instrumentIds=NSE:RELIANCE", f"{SEARCH}?query=a"):
@@ -135,18 +135,22 @@ def test_signed_out_is_401(owner_stream: OwnerFactory) -> None:  # noqa: F811
         assert response.status_code == 401 and response.json()["code"] == "UNAUTHENTICATED"
 
 
-def test_other_accounts_and_pending_setup_are_403(owner_stream: OwnerFactory) -> None:  # noqa: F811
+def test_other_accounts_are_403(owner_stream: OwnerFactory) -> None:
     _, other, _ = owner(owner_stream, phone=OTHER_PHONE, owner_phone=PHONE)
     for url in (f"{QUOTES}?instrumentIds=NSE:RELIANCE", f"{SEARCH}?query=a"):
         response = other.get(url)
         assert response.status_code == 403 and response.json()["code"] == "MARKET_OWNER_FORBIDDEN"
+
+
+def test_a_session_pending_authenticator_setup_is_403(owner_stream: OwnerFactory) -> None:
     _, pending, _ = owner(owner_stream, ready=False)
-    assert pending.get(f"{SEARCH}?query=a").status_code == 403
+    response = pending.get(f"{SEARCH}?query=a")
+    assert response.status_code == 403 and response.json()["code"] == "MARKET_OWNER_FORBIDDEN"
 
 
 def test_feed_disabled_is_404_for_everyone(
     make_app: Callable[..., TestClient],
-    owner_stream: OwnerFactory,  # noqa: F811
+    owner_stream: OwnerFactory,
 ) -> None:
     client = make_app()  # market_stream_enabled stays false
     browser = Browser(client)
@@ -157,12 +161,10 @@ def test_feed_disabled_is_404_for_everyone(
             assert response.status_code == 404 and response.json()["code"] == "NOT_FOUND"
 
 
-def test_tester_session_is_denied_first_even_when_the_feed_is_off(
-    client: TestClient, clock: FakeClock
-) -> None:
-    tester = signed_in(client, clock)  # the feed is off on this app
+def test_tester_session_is_denied_first_even_when_the_feed_is_off(signed_in: Browser) -> None:
+    # The feed is off on this app; a tester session is still refused first.
     for url in (f"{QUOTES}?instrumentIds=NSE:RELIANCE", f"{SEARCH}?query=a"):
-        response = tester.get(url)
+        response = signed_in.get(url)
         assert response.status_code == 403, response.text
         assert response.json()["code"] == "TESTER_ACCESS_DENIED"
 
@@ -181,7 +183,7 @@ def test_source_failures_and_unsupported_sources_are_503(
     assert mock_browser.get(f"{SEARCH}?query=a").status_code == 503
 
 
-def test_owner_routes_are_get_only(owner_stream: OwnerFactory) -> None:  # noqa: F811
+def test_owner_routes_are_get_only(owner_stream: OwnerFactory) -> None:
     client, browser, _ = owner(owner_stream)
     for path in (QUOTES, SEARCH):
         assert client.post(path).status_code in (404, 405)

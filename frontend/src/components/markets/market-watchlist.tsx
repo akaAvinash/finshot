@@ -12,11 +12,13 @@ import { cn } from "@/lib/utils";
 import { WatchlistToggle } from "./instrument-search";
 import { QuoteChange } from "./market-summary";
 
-export function MarketWatchlist({ instruments, quotes, activeId, ids, onSelect, onToggle, onFind }: {
+export function MarketWatchlist({ instruments, quotes, activeId, ids, canFind, quoteStatuses, onSelect, onToggle, onFind }: {
   instruments: Instrument[];
   quotes: ReadonlyMap<string, InstrumentQuote>;
   activeId: string;
   ids: string[];
+  canFind: boolean;
+  quoteStatuses?: ReadonlyMap<string, string>;
   onSelect: (id: string) => void;
   onToggle: (instrument: Instrument, add: boolean) => void;
   onFind: (event: MouseEvent<HTMLButtonElement>) => void;
@@ -36,7 +38,7 @@ export function MarketWatchlist({ instruments, quotes, activeId, ids, onSelect, 
           <Star aria-hidden className="size-4 text-accent-foreground" /> Watchlist
           <span className="text-xs font-medium text-muted-foreground">{saved.length}</span>
         </h2>
-        <Button variant="outline" size="sm" onClick={onFind}><Plus aria-hidden /> Add instrument</Button>
+        <Button variant="outline" size="sm" onClick={onFind} disabled={!canFind}><Plus aria-hidden /> Add instrument</Button>
       </header>
       <div className="relative mx-4 mb-3">
         <Label htmlFor={inputId} className="sr-only">Search watchlist</Label>
@@ -48,6 +50,7 @@ export function MarketWatchlist({ instruments, quotes, activeId, ids, onSelect, 
         <ul aria-label="Saved instruments" className="max-h-81 space-y-1.5 overflow-y-auto px-4 pb-4">
           {results.map((instrument) => {
             const quote = quotes.get(instrument.id);
+            const status = quoteStatuses?.get(instrument.id) ?? (quoteStatuses && !quote ? "Quote unavailable" : undefined);
             const active = instrument.id === activeId;
 
             return (
@@ -59,10 +62,13 @@ export function MarketWatchlist({ instruments, quotes, activeId, ids, onSelect, 
                     <span className="block truncate text-sm font-semibold">{instrument.symbol}</span>
                     <span className="block truncate text-xs text-muted-foreground">{instrument.name}</span>
                   </span>
-                  {quote && (
+                  {(quote || status) && (
                     <span className="flex shrink-0 flex-col items-end">
-                      <span className="text-sm font-medium tabular-nums">{formatInr(quote.price)}</span>
-                      <QuoteChange quote={quote} />
+                      {quote && <>
+                        <span className="text-sm font-medium tabular-nums">{formatInr(quote.price)}</span>
+                        <QuoteChange quote={quote} />
+                      </>}
+                      {status && <span className="text-right text-xs text-muted-foreground">{status}</span>}
                     </span>
                   )}
                 </button>
@@ -73,7 +79,8 @@ export function MarketWatchlist({ instruments, quotes, activeId, ids, onSelect, 
         </ul>
       ) : (
         <div className="px-4 pb-6 pt-3 text-center text-sm text-muted-foreground">
-          {saved.length ? "No saved instruments match your search." : "Your watchlist is empty. Add an instrument to track it here."}
+          {saved.length ? "No saved instruments match your search." : !canFind && ids.length ? "Waiting for the instrument list." :
+            "Your watchlist is empty. Add an instrument to track it here."}
         </div>
       )}
     </Card>

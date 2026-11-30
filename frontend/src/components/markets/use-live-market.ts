@@ -1,13 +1,14 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { checkMarketStreamSession, marketStreamUrl, parseMarketFrame, type FeedState, type MarketStreamFrame } from "@/lib/api/market-stream";
+import { checkMarketStreamSession, marketStreamUrl, parseMarketFrame, type FeedState, type MarketStreamFrame, type MarketStreamMode } from "@/lib/api/market-stream";
 import type { ChartRequest } from "./use-market-data";
 
 type Snapshot = Extract<MarketStreamFrame, { type: "snapshot" }>;
 type Update = Extract<MarketStreamFrame, { type: "update" }>;
 type Connection = "connecting" | "connected" | "reconnecting" | "disconnected" | "signed-out" | "forbidden";
 type LiveMarket = { connection: Connection; feed?: FeedState; snapshot?: Snapshot };
+export type LiveMarketView = LiveMarket & { retry: () => void };
 
 const retryDelays = [1500, 3500, 7000];
 const quoteStaleAfter = 30_000;
@@ -28,7 +29,16 @@ function updateSnapshot(snapshot: Snapshot, update: Update): Snapshot {
   };
 }
 
-export function useLiveMarket(enabled: boolean, instrumentId: string, request: ChartRequest) {
+export function streamQuoteStatus(market: LiveMarket, mode: MarketStreamMode) {
+  const { connection, feed, snapshot } = market;
+  if (!snapshot) return connection === "connecting" || connection === "reconnecting" ? "Waiting for quote" : "Quote unavailable";
+  if (mode === "mock") return connection === "connected" && feed === "live" ? "Simulated quote" : "Last simulated quote";
+  if (connection === "connected" && feed === "live") return "Live exchange quote";
+  if (connection === "connected" && feed === "closed") return "Market closed";
+  return "Stale quote";
+}
+
+export function useLiveMarket(enabled: boolean, instrumentId: string, request: ChartRequest): LiveMarketView {
   const [settled, setSettled] = useState<{ instrumentId: string; request: ChartRequest; revision: number; market: LiveMarket }>();
   const [revision, setRevision] = useState(0);
   const current = enabled && settled?.request === request && settled.instrumentId === instrumentId && settled.revision === revision;

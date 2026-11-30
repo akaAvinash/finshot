@@ -91,8 +91,10 @@ Account Settings saves the display name and timezone on the server, lists active
 
 After building the frontend, run `npm run test:e2e:staging`. The local ingress fixture listens on `127.0.0.1:3101`, the API fixture on `127.0.0.1:3102`, and the production frontend build on `127.0.0.1:3103`. The suite exercises auth, browser cookies, rate-limit isolation, and signed-in paper reports and CSV export without contacting staging or sending SMS.
 
-## Owner-only Zerodha chart
+## Owner-only Zerodha Markets
 
 On private staging, set `TRADEO_MARKET_STREAM_PROVIDER=kite` and `TRADEO_MARKET_STREAM_OWNER_USER_ID` in the Next.js server environment. The provider must match `MARKET_STREAM_PROVIDER` on the API. Use `mock` on both services to check the explicitly labeled simulated stream. A missing provider or owner setting leaves the existing demo chart available. The chart uses the signed-in browser session. Kite credentials stay on the API server.
 
-Configure the ingress to send WebSocket upgrades for `/api/v1/market/stream` directly to the API, preserving the browser's Origin and cookies. See the [backend market stream runbook](../backend/docs/MARKET_STREAM.md) for enabling the API and provisioning the Kite token. The selected chart uses the stream, and the market overview and watchlist continue to show their labeled REST snapshots.
+Configure the ingress to send WebSocket upgrades for `/api/v1/market/stream` directly to the API, preserving the browser's Origin and cookies. See the [backend market stream runbook](../backend/docs/MARKET_STREAM.md) for enabling the API and provisioning the Kite token.
+
+In Kite mode the chart and Instrument Details use the stream for the selected instrument. Market Overview and Watchlist refresh together through `GET /api/v1/market/owner/quotes`. Find Instrument uses `GET /api/v1/market/owner/instruments`. Both HTTP routes pass through the signed-in frontend proxy and require backend support for contract 0.15. Missing or failed quotes show as unavailable. Older exchange quotes are labeled stale during the session. The chart opens independently of these HTTP requests, including when the public demo overview is unavailable.

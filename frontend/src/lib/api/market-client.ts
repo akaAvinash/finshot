@@ -1,5 +1,6 @@
 import { createMarketMock, type MarketChartScenario } from "./market-mock";
-import type { Instrument, InstrumentQuote, MarketCandle, MarketCandles, MarketDataClient, MarketOverview, MarketTimeframe } from "./market-types";
+import type { Instrument, InstrumentQuote, MarketCandle, MarketCandles, MarketDataClient, MarketOverview, MarketSession, MarketTimeframe, OwnerInstrumentSearch, OwnerMarketQuotes, OwnerQuote } from "./market-types";
+import { stagingRequest } from "./staging-client";
 
 export type MarketMode = "preview" | "staging";
 
@@ -11,12 +12,12 @@ export function isMarketTimestamp(value: unknown): value is string {
   return typeof value === "string" && Number.isFinite(Date.parse(value));
 }
 
-function instrumentId(value: unknown): value is string {
+export function isInstrumentId(value: unknown): value is string {
   return typeof value === "string" && /^NSE:[A-Z0-9_.&-]+$/.test(value);
 }
 
 function instrument(value: unknown): value is Instrument {
-  return isMarketObject(value) && instrumentId(value.id) && typeof value.symbol === "string" && Boolean(value.symbol)
+  return isMarketObject(value) && isInstrumentId(value.id) && typeof value.symbol === "string" && Boolean(value.symbol)
     && typeof value.name === "string" && value.exchange === "NSE" && value.currency === "INR"
     && (value.kind === "index" || value.kind === "equity")
     && Array.isArray(value.aliases) && value.aliases.every((alias) => typeof alias === "string");
@@ -36,7 +37,7 @@ function ohlc(low: unknown, open: unknown, close: unknown, high: unknown) {
 }
 
 export function isMarketQuote(value: unknown): value is InstrumentQuote {
-  return isMarketObject(value) && instrumentId(value.instrumentId)
+  return isMarketObject(value) && isInstrumentId(value.instrumentId)
     && ohlc(value.low, value.open, value.price, value.high)
     && price(value.previousClose) && Number.isFinite(value.change) && Number.isFinite(value.changePercent)
     && volume(value.volume) && (value.trend === "up" || value.trend === "down" || value.trend === "flat");
@@ -56,15 +57,49 @@ export function parseMarketCandles(data: unknown, id: string, timeframe: MarketT
   return { instrumentId: id, timeframe, source: data.source, asOf: data.asOf, freshness: data.freshness, candles: data.candles };
 }
 
-function overview(value: unknown): value is MarketOverview {
-  if (!isMarketObject(value) || (value.source !== "demo" && value.source !== "market") || !isMarketTimestamp(value.asOf)
-    || !Array.isArray(value.quotes) || !value.quotes.every(isMarketQuote) || !isMarketObject(value.session)) return false;
-
-  const { exchange, timezone, status, opensAt, closesAt } = value.session;
+function isMarketSession(value: unknown): value is MarketSession {
+  if (!isMarketObject(value)) return false;
+  const { exchange, timezone, status, opensAt, closesAt } = value;
   return exchange === "NSE" && timezone === "Asia/Kolkata"
     && (status === "open" || status === "closed" || status === "preopen")
     && isMarketTimestamp(opensAt) && isMarketTimestamp(closesAt) && Date.parse(opensAt) < Date.parse(closesAt);
 }
+
+function overview(value: unknown): value is MarketOverview {
+  return isMarketObject(value) && (value.source === "demo" || value.source === "market") && isMarketTimestamp(value.asOf)
+    && Array.isArray(value.quotes) && value.quotes.every(isMarketQuote) && isMarketSession(value.session);
+}
+
+function isOwnerQuote(value: unknown): value is OwnerQuote {
+  return isMarketObject(value) && isMarketTimestamp(value.asOf) && isMarketQuote(value);
+}
+
+const ownerSearchLimit = 20;
+
+export const ownerMarketClient = {
+  getQuotes(instrumentIds: string, signal: AbortSignal) {
+    const requested = new Set(instrumentIds.split(","));
+    return stagingRequest<OwnerMarketQuotes>(`market/owner/quotes?${new URLSearchParams({ instrumentIds })}`, (data) => {
+      if (!isMarketObject(data) || data.source !== "market" || !isMarketSession(data.session) ||
+        !Array.isArray(data.quotes) || !data.quotes.every(isOwnerQuote) ||
+        !Array.isArray(data.unknown) || !data.unknown.every(isInstrumentId)) return;
+
+      const returned = [...data.quotes.map(({ instrumentId }) => instrumentId), ...data.unknown];
+      if (returned.some((id) => !requested.has(id)) || new Set(returned).size !== returned.length) return;
+      return { source: data.source, session: data.session, quotes: data.quotes, unknown: data.unknown };
+    }, signal);
+  },
+  searchInstruments(query: string, signal: AbortSignal) {
+    const params = new URLSearchParams({ query, limit: String(ownerSearchLimit) });
+    return stagingRequest<OwnerInstrumentSearch>(`market/owner/instruments?${params}`, (data) => {
+      if (!isMarketObject(data) || data.source !== "market" || typeof data.truncated !== "boolean" ||
+        !Array.isArray(data.instruments) || data.instruments.length > ownerSearchLimit || !data.instruments.every(instrument) ||
+        new Set(data.instruments.map(({ id }) => id)).size !== data.instruments.length) return;
+
+      return { source: data.source, instruments: data.instruments, truncated: data.truncated };
+    }, signal);
+  },
+};
 
 async function read(path: string, signal: AbortSignal | undefined): Promise<unknown> {
   const response = await fetch(`/api/v1/market/${path}`, {

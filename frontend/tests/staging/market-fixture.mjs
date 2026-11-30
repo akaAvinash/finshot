@@ -27,6 +27,23 @@ export function stagingOverview(mode) {
   };
 }
 
+export function ownerQuotes(ids) {
+  const prices = new Map([["NSE:NIFTY50", 23200], ["NSE:SBIN", 575], ["NSE:M&M", 2780]]);
+  const receivedAt = Date.now();
+  return {
+    source: "market",
+    session: { ...stagingOverview("ready").session, status: "open" },
+    quotes: ids.flatMap((instrumentId) => {
+      const price = prices.get(instrumentId);
+      if (price === undefined) return [];
+      const asOf = new Date(receivedAt - (instrumentId === "NSE:SBIN" ? 60_000 : 0)).toISOString();
+      return [{ instrumentId, price, previousClose: price - 10, change: 10, changePercent: 10 / (price - 10) * 100,
+        open: price - 4, high: price + 2, low: price - 6, volume: instrumentId === "NSE:NIFTY50" ? null : 8500, trend: "up", asOf }];
+    }),
+    unknown: ids.filter((id) => !prices.has(id)),
+  };
+}
+
 export function stagingCandles(instrumentId, timeframe, mode) {
   const quote = quotes.find((value) => value.instrumentId === instrumentId);
   if (!quote) return null;

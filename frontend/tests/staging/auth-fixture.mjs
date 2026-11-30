@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { createServer, request as httpRequest } from "node:http";
 import { isIP } from "node:net";
 import { stagingReport, stagingReportCsv } from "./paper-report-fixture.mjs";
-import { stagingCandles, stagingInstruments, stagingOverview } from "./market-fixture.mjs";
+import { ownerQuotes, stagingCandles, stagingInstruments, stagingOverview } from "./market-fixture.mjs";
 import { createAlertsFixture, isAlertsFixtureRequest } from "./alerts-fixture.mjs";
 import { createWorkspaceFixture } from "./workspace-fixture.mjs";
 
@@ -188,6 +188,7 @@ createServer(async (request, response) => {
   const clientIp = request.headers["x-forwarded-for"];
 
   const marketRead = request.method === "GET" && url.pathname.startsWith("/api/v1/market/");
+  const ownerMarketRead = marketRead && url.pathname.startsWith("/api/v1/market/owner/");
   const workspaceRead = request.method === "GET" && (workspaceReads.has(url.pathname) || url.pathname.startsWith("/api/v1/backtests/preview/runs/") ||
     /^\/api\/v1\/broker-connections\/[^/]+\/portfolio$/.test(url.pathname));
   const workspaceCommand = (request.method === "POST" && (workspaceCommands.has(url.pathname) ||
@@ -197,11 +198,28 @@ createServer(async (request, response) => {
     if (clientIp !== fixtureAddresses.get("primary") || request.headers["x-tradeo-client-ip"] || request.headers["x-tradeo-ingress-token"]) {
       return error(response, 400, "UNEXPECTED_HEADERS");
     }
-    const allowedCookies = marketRead ? [] : workspaceCommand ? [sessionName, csrfName] : [sessionName];
+    const allowedCookies = marketRead && !ownerMarketRead ? [] : workspaceCommand ? [sessionName, csrfName] : [sessionName];
     if (Object.keys(cookies).some((name) => !allowedCookies.includes(name))) return error(response, 400, "UNEXPECTED_HEADERS");
     if (marketRead) {
       if (request.headers.authorization || request.headers.origin || request.headers["x-csrf-token"]) {
         return error(response, 400, "UNEXPECTED_HEADERS");
+      }
+      if (ownerMarketRead) {
+        if (!session) return error(response, 401, "UNAUTHENTICATED");
+        if (session.phone === testerNumber) return error(response, 403, "TESTER_ACCESS_DENIED");
+        if (session.phone !== ownerNumber || !accountRows.get(session.phone).totpEnabled) return error(response, 403, "MARKET_OWNER_FORBIDDEN");
+        if (marketMode === "unavailable") return error(response, 503, "MARKET_DATA_UNAVAILABLE");
+        if (url.pathname === "/api/v1/market/owner/instruments") {
+          const query = url.searchParams.get("query");
+          if (!query || url.searchParams.get("limit") !== "20") return error(response, 400, "INVALID_REQUEST");
+          return json(response, 200, { ...stagingInstruments(query), source: "market", truncated: false });
+        }
+        if (url.pathname === "/api/v1/market/owner/quotes") {
+          const ids = url.searchParams.get("instrumentIds")?.split(",") ?? [];
+          if (!ids.length || ids.length !== new Set(ids).size) return error(response, 400, "INVALID_REQUEST");
+          return json(response, 200, ownerQuotes(ids));
+        }
+        return error(response, 404, "NOT_FOUND");
       }
       if (marketMode === "unavailable") return error(response, 503, "MARKET_DATA_UNAVAILABLE");
       if (url.pathname === "/api/v1/market/overview") {

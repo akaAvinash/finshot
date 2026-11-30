@@ -27,18 +27,24 @@ export type InstrumentQuote = {
   trend: "up" | "down" | "flat";
 };
 
+export type MarketSession = {
+  exchange: "NSE";
+  status: "preopen" | "open" | "closed";
+  timezone: "Asia/Kolkata";
+  opensAt: string;
+  closesAt: string;
+};
+
 export type MarketOverview = {
   source: MarketSource;
   asOf: string;
-  session: {
-    exchange: "NSE";
-    status: "preopen" | "open" | "closed";
-    timezone: "Asia/Kolkata";
-    opensAt: string;
-    closesAt: string;
-  };
+  session: MarketSession;
   quotes: InstrumentQuote[];
 };
+
+export type OwnerQuote = InstrumentQuote & { asOf: string };
+export type OwnerMarketQuotes = { source: "market"; session: MarketSession; quotes: OwnerQuote[]; unknown: string[] };
+export type OwnerInstrumentSearch = { source: "market"; instruments: Instrument[]; truncated: boolean };
 
 export type MarketCandle = {
   time: string;

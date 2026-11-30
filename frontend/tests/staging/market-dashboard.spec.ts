@@ -111,7 +111,7 @@ test("wires owner quotes and search independently of the chart stream and demo d
   const publicMarketRequests: string[] = [];
   const batches: string[][] = [];
   await signInStaging(page, "/markets", ownerPhone);
-  await expect(page.getByRole("region", { name: "Backend demo market indices" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Zerodha market indices" })).toContainText("23,200.00");
 
   page.on("request", (request) => {
     const url = new URL(request.url());
@@ -240,6 +240,10 @@ test("wires owner quotes and search independently of the chart stream and demo d
 });
 
 test("shows backend quotes and paper figures and keeps their failures independent", async ({ page, request }) => {
+  const ownerRequests: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.startsWith("/api/v1/market/owner/")) ownerRequests.push(request.url());
+  });
   await signInStaging(page);
   await expect(page.getByRole("heading", { name: "Trading overview" })).toBeVisible();
   await expect(page.getByRole("region", { name: "Backend demo market indices" })).toContainText("23,123.45");
@@ -277,6 +281,63 @@ test("shows backend quotes and paper figures and keeps their failures independen
   await expect(page.getByText("₹25,064.00", { exact: true })).toHaveCount(0);
   await expect(page.getByText("100.0%", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("region", { name: "Backend demo market indices" })).toBeVisible();
+  expect(ownerRequests).toEqual([]);
+});
+
+test("refreshes the owner's Dashboard indices and watchlist together without demo fallback", async ({ page, request }) => {
+  const publicReads: string[] = [];
+  const batches: string[][] = [];
+  let priceIncrease = 0;
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/v1/market/overview" || path === "/api/v1/market/instruments") publicReads.push(path);
+  });
+  await page.route("**/api/v1/market/owner/quotes?*", async (route) => {
+    const ids = new URL(route.request().url()).searchParams.get("instrumentIds")!.split(",");
+    batches.push(ids);
+    const response = await route.fetch();
+    if (!response.ok() || priceIncrease === 0) return route.fulfill({ response });
+    const data = await response.json();
+    await route.fulfill({ response, json: { ...data, quotes: data.quotes.map((quote: InstrumentQuote) => ({
+      ...quote, price: quote.price + priceIncrease, high: quote.high + priceIncrease, change: quote.change + priceIncrease,
+      changePercent: (quote.change + priceIncrease) / quote.previousClose * 100,
+    })) } });
+  });
+
+  await page.clock.install();
+  await signInStaging(page, "/dashboard", ownerPhone);
+  const indices = page.getByRole("region", { name: "Zerodha market indices" });
+  const watchlist = page.getByRole("region", { name: "Watchlist" });
+  const paper = page.getByRole("region", { name: "Paper performance" });
+  await expect(indices).toContainText("23,200.00");
+  await expect(indices).toContainText("NIFTY 50");
+  await expect(watchlist.getByRole("listitem").filter({ hasText: "SBIN" })).toContainText("Stale quote");
+  await expect(watchlist.getByRole("listitem").filter({ hasText: "HDFCBANK" })).toContainText("Quote unavailable");
+  await expect(paper).toContainText("₹25,064.00");
+  expect(batches).toEqual([["NSE:NIFTY50", "NSE:BANKNIFTY", "NSE:FINNIFTY", "NSE:RELIANCE", "NSE:HDFCBANK", "NSE:SBIN"]]);
+  const canvas = page.getByRole("group", { name: "Cumulative realised paper P&L chart" }).locator("canvas").first();
+  await canvas.evaluate((element) => element.setAttribute("data-original-canvas", "true"));
+
+  priceIncrease = 10;
+  await page.clock.fastForward(16_000);
+  await expect(indices).toContainText("23,210.00");
+  await expect(watchlist).toContainText("585.00");
+  await expect(canvas).toHaveAttribute("data-original-canvas", "true");
+  expect(batches).toHaveLength(2);
+
+  expect((await request.post(`${fixture}/market/unavailable`)).status()).toBe(204);
+  await page.getByRole("button", { name: "Refresh dashboard" }).click();
+  await expect(page.getByRole("heading", { name: "Market quotes could not load" })).toBeVisible();
+  await expect(indices).toContainText("Quote unavailable");
+  await expect(indices).not.toContainText("23,210.00");
+  await expect(watchlist).not.toContainText("585.00");
+  await expect(paper).toContainText("₹25,064.00");
+
+  expect((await request.post(`${fixture}/market/ready`)).status()).toBe(204);
+  await page.getByRole("button", { name: "Retry market data" }).click();
+  await expect(indices).toContainText("23,210.00");
+  await expect(watchlist).toContainText("585.00");
+  expect(publicReads).toEqual([]);
 });
 
 test("uses the staged instrument catalog and handles candle state changes without samples", async ({ page, request }) => {

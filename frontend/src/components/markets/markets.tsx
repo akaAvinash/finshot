@@ -10,9 +10,9 @@ import { useNotification } from "@/components/ui/notifications";
 import { Status } from "@/components/ui/status";
 import type { Instrument, InstrumentQuote, MarketTimeframe } from "@/lib/api/market-types";
 import { isInstrumentId, type MarketMode } from "@/lib/api/market-client";
-import { demoInstruments } from "@/lib/api/market-fixture";
 import type { MarketStreamMode } from "@/lib/api/market-stream";
 import type { MarketChartScenario } from "@/lib/api/market-mock";
+import { ownerInstrument, ownerMarketIndexIds } from "@/lib/market/owner-instruments";
 import { updateWatchlist, useWatchlist } from "@/lib/market/watchlist";
 import { InstrumentSearch } from "./instrument-search";
 import { MarketChartPanel } from "./market-chart-panel";
@@ -21,14 +21,13 @@ import { InstrumentDetails, MarketOverviewCards, MarketSession } from "./market-
 import { MarketWatchlist } from "./market-watchlist";
 import { streamQuoteStatus, useLiveMarket } from "./use-live-market";
 import { useMarketSnapshot, useStreamDemoCatalog, type ChartRequest } from "./use-market-data";
-import { ownerQuoteBatch, ownerQuoteStatus, useOwnerMarketQuotes } from "./use-owner-market-quotes";
+import { latestOwnerQuoteAt, ownerQuoteBatch, ownerQuoteStatus, useOwnerMarketQuotes } from "./use-owner-market-quotes";
 
-const overviewIds = ["NSE:NIFTY50", "NSE:BANKNIFTY", "NSE:FINNIFTY", "NSE:RELIANCE"];
+const overviewIds = [...ownerMarketIndexIds, "NSE:RELIANCE"];
 const defaultRequest: ChartRequest = { instrumentId: overviewIds[0], timeframe: "15m", scenario: "ready" };
 const initialInstrument: Instrument = {
   id: defaultRequest.instrumentId, symbol: "NIFTY 50", name: "NSE Nifty 50", exchange: "NSE", currency: "INR", kind: "index", aliases: [],
 };
-const knownInstruments = new Map(demoInstruments.map((instrument) => [instrument.id, instrument]));
 
 export function Markets({ mode = "preview", stream }: { mode?: MarketMode; stream?: MarketStreamMode }) {
   const { snapshot, retry } = useMarketSnapshot(mode, !stream);
@@ -74,11 +73,8 @@ export function Markets({ mode = "preview", stream }: { mode?: MarketMode; strea
   const snapshotData = snapshot.status === "ready" ? snapshot.data : undefined;
   const catalogData = catalog.status === "ready" ? catalog.data : undefined;
   const catalogSource = owner ? "market" : stream ? catalogData?.source : snapshotData?.catalogSource;
-  const instruments = owner ? ownerIds.map((id): Instrument => {
-    const symbol = id.slice("NSE:".length);
-    return ownerInstruments.get(id) ?? knownInstruments.get(id) ??
-      { id, symbol, name: symbol, exchange: "NSE", currency: "INR", kind: "equity", aliases: [] };
-  }) : stream ? catalogData?.instruments ?? [initialInstrument] : snapshotData?.instruments ?? [];
+  const instruments = owner ? ownerIds.map((id) => ownerInstruments.get(id) ?? ownerInstrument(id))
+    : stream ? catalogData?.instruments ?? [initialInstrument] : snapshotData?.instruments ?? [];
   const snapshotQuotes = new Map(snapshotData?.overview.quotes.map((quote) => [quote.instrumentId, quote]));
   const instrument = instruments.find(({ id }) => id === request.instrumentId) ??
     (stream ? initialInstrument : instruments.find(({ id }) => snapshotQuotes.has(id)));
@@ -91,13 +87,11 @@ export function Markets({ mode = "preview", stream }: { mode?: MarketMode; strea
     ? batchResult.data : undefined;
   const quotes = stream ? new Map<string, InstrumentQuote>() : snapshotQuotes;
   const quoteStatuses = stream ? new Map<string, string>() : undefined;
-  let latestQuoteAt: string | undefined;
 
   if (batchData) {
     for (const quote of batchData.quotes) {
       quotes.set(quote.instrumentId, quote);
       quoteStatuses?.set(quote.instrumentId, ownerQuoteStatus(quote, batchData.session, now));
-      if (!latestQuoteAt || Date.parse(quote.asOf) > Date.parse(latestQuoteAt)) latestQuoteAt = quote.asOf;
     }
   }
   if (stream === "mock") {
@@ -149,7 +143,7 @@ export function Markets({ mode = "preview", stream }: { mode?: MarketMode; strea
       {(stream || snapshotData) && (
         <>
           {snapshotData && !stream && <MarketSession {...snapshotData.overview} />}
-          {batchData && <MarketSession session={batchData.session} source={batchData.source} asOf={latestQuoteAt} />}
+          {batchData && <MarketSession session={batchData.session} source={batchData.source} asOf={latestOwnerQuoteAt(batchData.quotes)} />}
           {overviewItems.length > 0 && <MarketOverviewCards items={overviewItems} activeId={activeId} onSelect={selectInstrument} />}
           <div className="grid items-start gap-4 min-[1160px]:grid-cols-[minmax(0,2.05fr)_minmax(18.5rem,1fr)] sm:gap-5">
             {instrument && (stream || selectedQuote) ? (

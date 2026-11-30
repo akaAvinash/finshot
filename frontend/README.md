@@ -98,3 +98,5 @@ On private staging, set `TRADEO_MARKET_STREAM_PROVIDER=kite` and `TRADEO_MARKET_
 Configure the ingress to send WebSocket upgrades for `/api/v1/market/stream` directly to the API, preserving the browser's Origin and cookies. See the [backend market stream runbook](../backend/docs/MARKET_STREAM.md) for enabling the API and provisioning the Kite token.
 
 In Kite mode the chart and Instrument Details use the stream for the selected instrument. Market Overview and Watchlist refresh together through `GET /api/v1/market/owner/quotes`. Find Instrument uses `GET /api/v1/market/owner/instruments`. Both HTTP routes pass through the signed-in frontend proxy and require backend support for contract 0.15. Missing or failed quotes show as unavailable. Older exchange quotes are labeled stale during the session. The chart opens independently of these HTTP requests, including when the public demo overview is unavailable.
+
+The owner's Dashboard market strip and saved Watchlist also share one owner quote request, refreshed about every 15 seconds. The market section shows its latest exchange timestamp and marks unavailable quotes. The paper ledger loads independently.

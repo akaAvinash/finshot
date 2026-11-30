@@ -1,7 +1,7 @@
 # Owner market stream
 
-Updated 2026-11-27 (UTC). Implements `contracts/live-market-stream.asyncapi.yaml`
-(0.1.0-draft, PR #83). Read-only: nothing here places, changes or reads orders.
+Updated 2026-11-30 (UTC). Implements `contracts/live-market-stream.asyncapi.yaml`
+(0.2.0-draft: chart stream PR #83, quotes stream PR #109). Read-only: nothing here places, changes or reads orders.
 
 ## What it does
 
@@ -22,6 +22,29 @@ The browser sends nothing. To switch instrument or timeframe, close and reconnec
 One upstream connection serves all owner connections. The REST market routes
 (`/instruments`, `/overview`, `/candles`) stay on demo data.
 
+## Quotes stream (many instruments)
+
+`GET /api/v1/market/stream?instrumentIds=NSE:NIFTY50,NSE:RELIANCE,...` (same URL
+and ingress route; the query selects the channel). 1 to 100 unique, well-formed
+ids and no other parameter, else 400. The same owner, Origin, session, cap and
+close-code rules apply; a quotes connection takes one slot of the shared cap.
+
+1. `snapshot`: `{source, session, quotes, unknown}`, from one batch quote call.
+   `unknown` ids are well-formed but not in the catalog.
+2. `status`: as above, plus `reason: brokerSessionEnded` with `unavailable` when
+   Kite refused the token (REST or ticker 403, or an empty token file).
+3. `quotes`: the newest quote per changed instrument, coalesced, with no polling
+   interval. Never sent before the snapshot, and never older than the last sent.
+
+The upstream feed state never refuses the upgrade. Until its snapshot has gone
+out, a quotes connection reports `unavailable` even when the shared ticker is
+live, and a refused token on its snapshot read is reported on that connection
+only (the chart streams keep the ticker's own state). If the snapshot cannot be
+served (token ended, outage), the socket opens, sends `status unavailable`, and
+retries the snapshot every 10 s and when the feed reconnects. After the owner
+presses Brokers > Reconnect the token file changes and the hub's next upstream
+attempt (backoff up to 60 s) restores the feed without any client action.
+
 ## Before the upgrade (HTTP status, error body `{code, message}`)
 
 | Order | Condition | Status | `code` |
@@ -30,8 +53,8 @@ One upstream connection serves all owner connections. The REST market routes
 | 2 | `Origin` is not exactly `PUBLIC_ORIGIN` | 403 | `ORIGIN_NOT_ALLOWED` |
 | 3 | No session cookie, or it is expired or revoked | 401 | `UNAUTHENTICATED` |
 | 4 | Not the owner, a tester session, or authenticator setup pending | 403 | `MARKET_STREAM_FORBIDDEN` |
-| 5 | Missing, unknown, repeated or extra query parameters; instrument not in the catalog | 400 | `INVALID_REQUEST` |
-| 6 | More than `MARKET_STREAM_MAX_CONNECTIONS` (5) streams, no first tick within `MARKET_STREAM_SNAPSHOT_TIMEOUT_SECONDS` (5), feed down, or history failed | 503 | `MARKET_STREAM_UNAVAILABLE` (with `Retry-After: 5`) |
+| 5 | Chart stream: missing, unknown, repeated or extra query parameters; instrument not in the catalog. Quotes stream: `instrumentIds` missing, empty, repeated, over 100 or duplicated, a malformed id, or any other parameter (an id missing from the catalog is not an error: it is listed in `unknown`) | 400 | `INVALID_REQUEST` |
+| 6 | Either stream: more than `MARKET_STREAM_MAX_CONNECTIONS` (5) streams (checked before any instrument is registered). Chart stream only: no first tick within `MARKET_STREAM_SNAPSHOT_TIMEOUT_SECONDS` (5), feed down, or history failed. The quotes stream opens during an outage instead and reports `status unavailable` | 503 | `MARKET_STREAM_UNAVAILABLE` (with `Retry-After: 5`) |
 
 ## After the upgrade (close codes)
 

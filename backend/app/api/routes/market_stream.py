@@ -1,5 +1,7 @@
 """/api/v1/market/stream: the owner-only, read-only market WebSocket, as
-specified in contracts/live-market-stream.asyncapi.yaml.
+specified in contracts/live-market-stream.asyncapi.yaml (ownerMarket). A
+query with instrumentIds selects the quotes channel instead (ownerQuotes,
+in market_quotes_stream.py), after the same Origin and session checks.
 
 Before the upgrade, checks run in this order and fail with an HTTP response
 in the shared error shape: 404 when the stream is disabled, 403 for an Origin
@@ -39,7 +41,7 @@ from app.auth.cookies import SESSION_COOKIE
 from app.auth.service import AuthService, SessionInfo
 from app.core.config import Settings
 from app.market.schemas import INSTRUMENT_ID_PATTERN, TIMEFRAMES, MarketCandle, MarketCandles
-from app.market.stream.hub import MarketStreamHub, Subscriber
+from app.market.stream.hub import MarketStreamHub, StatusReason, Subscriber
 from app.market.stream.messages import (
     MarketSnapshotFrame,
     MarketStatusFrame,
@@ -208,6 +210,12 @@ async def market_stream(websocket: WebSocket) -> None:
         if not settings.market_stream_enabled or hub is None:
             raise _Denied(404, "NOT_FOUND", "API endpoint not found.")
         token = await _authorize(websocket, settings, auth)
+        if any(key == "instrumentIds" for key, _ in websocket.query_params.multi_items()):
+            # The quotes channel shares this URL; its query selects it.
+            from app.api.routes.market_quotes_stream import quotes_stream
+
+            await quotes_stream(websocket, settings, hub, auth, token)
+            return
         instrument_id, timeframe = await _selection(websocket, hub)
     except _Denied as denied:
         await _deny(websocket, denied)
@@ -317,9 +325,9 @@ async def _serve(
     history = snapshot.history.candles
     builder = CandleBuilder(timeframe, history[-1] if history else None)
     builder.apply(first_tick)
-    last_state: FeedState = hub.state()
+    last_status = hub.status()
     enqueue(snapshot)
-    enqueue(MarketStatusFrame(state=last_state, sent_at=hub.now()))
+    enqueue(status_frame(hub, last_status))
     last_sent = time.monotonic()
 
     try:
@@ -370,18 +378,25 @@ async def _serve(
                     return await close(CLOSE_OVERLOADED)
                 last_sent = time.monotonic()
 
-            state = hub.state()
+            status = hub.status()
             now = time.monotonic()
-            if state != last_state or now - last_sent >= settings.market_stream_heartbeat_seconds:
-                if not enqueue(MarketStatusFrame(state=state, sent_at=hub.now())):
+            if status != last_status or now - last_sent >= settings.market_stream_heartbeat_seconds:
+                if not enqueue(status_frame(hub, status)):
                     return await close(CLOSE_OVERLOADED)
-                last_state, last_sent = state, now
+                last_status, last_sent = status, now
     finally:
         for task in (writer, receiver, overflow, getter):
             if task is not None:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
+
+
+def status_frame(
+    hub: MarketStreamHub, status: tuple[FeedState, StatusReason | None]
+) -> MarketStatusFrame:
+    state, reason = status
+    return MarketStatusFrame(state=state, reason=reason, sent_at=hub.now())
 
 
 def _update_frames(

@@ -16,8 +16,9 @@ import { formatInr, formatSnapshotDate } from "@/lib/format";
 import { ownerInstrument, ownerMarketIndexIds } from "@/lib/market/owner-instruments";
 import { useWatchlist } from "@/lib/market/watchlist";
 import { MarketSession } from "../markets/market-summary";
+import { OwnerQuoteNotice, OwnerQuoteProvider, ownerQuoteRowStatus, useOwnerQuoteFeed } from "../markets/owner-quote-feed";
 import { useMarketSnapshot } from "../markets/use-market-data";
-import { latestOwnerQuoteAt, ownerQuoteBatch, ownerQuoteStatus, useOwnerMarketQuotes } from "../markets/use-owner-market-quotes";
+import { ownerQuoteBatch } from "../markets/use-owner-market-quotes";
 import { PortfolioChart } from "./portfolio-chart";
 import { MarketStrip, MetricGrid, RecentActivity, Watchlist, type DashboardQuote } from "./snapshot-cards";
 
@@ -30,9 +31,6 @@ export function StagingDashboard({ today: initialDate, ownerQuotes }: { today: s
   const [revision, setRevision] = useState(0);
   const [today, setToday] = useState(initialDate);
   const watchlist = useWatchlist();
-  const ownerMarket = useOwnerMarketQuotes(ownerQuotes ? ownerQuoteBatch([...ownerMarketIndexIds, ...watchlist]) : "");
-  const marketStatus = ownerQuotes ? ownerMarket.result.status : snapshot.status;
-  const retryMarket = ownerQuotes ? ownerMarket.retry : retry;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -54,26 +52,14 @@ export function StagingDashboard({ today: initialDate, ownerQuotes }: { today: s
   }
 
   const market = !ownerQuotes && snapshot.status === "ready" ? snapshot.data : null;
-  const exchange = ownerQuotes && ownerMarket.result.status === "ready" ? ownerMarket.result.data : undefined;
-  const ownerById = new Map(exchange?.quotes.map((quote) => [quote.instrumentId, quote]));
-
-  function ownerRow(id: string): DashboardQuote {
-    const { symbol, name } = ownerInstrument(id);
-    const quote = ownerById.get(id);
-    if (!quote || !exchange) return { symbol, name, status: marketStatus === "loading" ? "Loading quote…" : "Quote unavailable" };
-
-    const status = ownerQuoteStatus(quote, exchange.session, ownerMarket.now);
-    return { symbol, name, price: quote.price, changePercent: quote.changePercent, status: status === "Stale quote" ? status : undefined };
-  }
-
   const instruments = market?.instruments;
   const byId = new Map(market?.overview.quotes.map((quote) => [quote.instrumentId, quote]));
   const quotes = (instruments ?? []).flatMap(({ id, symbol, name, kind }) => {
     const quote = byId.get(id);
     return quote ? [{ id, symbol, name, kind, price: quote.price, changePercent: quote.changePercent }] : [];
   });
-  const indices = ownerQuotes ? ownerMarketIndexIds.map(ownerRow) : quotes.filter(({ kind }) => kind === "index");
-  const savedQuotes = ownerQuotes ? watchlist.filter(isInstrumentId).map(ownerRow) : watchlist.flatMap((id) => {
+  const indices = quotes.filter(({ kind }) => kind === "index");
+  const savedQuotes = watchlist.flatMap((id) => {
     const quote = quotes.find((item) => item.id === id);
     return quote ? [quote] : [];
   });
@@ -92,29 +78,29 @@ export function StagingDashboard({ today: initialDate, ownerQuotes }: { today: s
   const monthPnl = ledger?.monthPnl ?? null;
   const closedTrades = paperReport?.summary.closedTrades ?? 0;
   const winningTrades = paperReport?.summary.winningTrades ?? 0;
-  const loading = marketStatus === "loading" || report.status === "loading" || equity.status === "loading";
+  const loading = (!ownerQuotes && snapshot.status === "loading") || report.status === "loading" || equity.status === "loading";
   const missingSession = report.status === "unauthenticated" || equity.status === "unauthenticated";
   const mismatch = report.status === "ready" && report.data.reconciliation?.status === "mismatch";
   const reportFailed = report.status === "error" || mismatch;
 
-  return (
+  const content = (
     <div className="space-y-4 sm:space-y-5">
       <PageHeading title="Trading overview" description="Paper performance and Indian market activity from the staging API."
         actions={<>
           <Status tone="accent" dot>Paper demo</Status>
-          <Button variant="outline" disabled={loading} onClick={() => { retryMarket(); reloadPaper(); }}>
-            <RefreshCw aria-hidden /> Refresh dashboard
-          </Button>
+          <DashboardRefresh disabled={loading} refresh={() => {
+            if (!ownerQuotes) retry();
+            reloadPaper();
+          }} />
         </>} />
 
-      {marketStatus === "loading" && <p role="status" className="text-sm text-muted-foreground">{ownerQuotes ? "Loading market quotes…" : "Loading market snapshot…"}</p>}
-      {marketStatus === "error" && <DataState error title={ownerQuotes ? "Market quotes could not load" : "Market snapshot could not load"}
-        description={ownerQuotes && ownerMarket.result.status === "error" ? ownerMarket.result.message : "The market API is unavailable. Paper data can still load."}
-        action={<Button variant="outline" onClick={retryMarket}>Retry market data</Button>} />}
+      {!ownerQuotes && snapshot.status === "loading" && <p role="status" className="text-sm text-muted-foreground">Loading market snapshot…</p>}
+      {!ownerQuotes && snapshot.status === "error" && <DataState error title="Market snapshot could not load"
+        description="The market API is unavailable. Paper data can still load."
+        action={<Button variant="outline" onClick={retry}>Retry market data</Button>} />}
       {ownerQuotes && <div className="space-y-3">
-        <p className="text-xs text-muted-foreground">Zerodha quotes · Refresh about every 15 seconds</p>
-        {exchange && <MarketSession session={exchange.session} source={exchange.source} asOf={latestOwnerQuoteAt(exchange.quotes)} />}
-        <MarketStrip indices={indices} label="Zerodha market indices" />
+        <OwnerQuoteNotice retryLabel="Retry market data" />
+        <OwnerDashboardIndices />
       </div>}
       {market && <div className="space-y-3">
         <MarketSession {...market.overview} />
@@ -157,11 +143,39 @@ export function StagingDashboard({ today: initialDate, ownerQuotes }: { today: s
             </div>
           </> : <p className="mt-5 text-sm text-muted-foreground">No realised P&amp;L history to display.</p>}
         </Card>
-        {(ownerQuotes || market) && <Watchlist quotes={savedQuotes}
-          description={ownerQuotes ? "Saved in this browser · Zerodha quotes" : "Saved in this browser · Market API quotes"}
-          empty={ownerQuotes ? "Your watchlist is empty. Add an instrument in Markets." : "No saved instruments have quotes in this snapshot."} />}
+        {ownerQuotes ? <OwnerDashboardWatchlist ids={watchlist} /> : market && <Watchlist quotes={savedQuotes}
+          description="Saved in this browser · Market API quotes" empty="No saved instruments have quotes in this snapshot." />}
       </div>
       {ledger && <RecentActivity trades={ledger.recentTrades} paper />}
     </div>
   );
+  return ownerQuotes ? <OwnerQuoteProvider batch={ownerQuoteBatch([...ownerMarketIndexIds, ...watchlist])}>{content}</OwnerQuoteProvider> : content;
+}
+
+function DashboardRefresh({ disabled, refresh }: { disabled: boolean; refresh: () => void }) {
+  const feed = useOwnerQuoteFeed();
+  return <Button variant="outline" disabled={disabled} onClick={() => {
+    if (feed?.phase === "delayed") feed.retry();
+    refresh();
+  }}><RefreshCw aria-hidden /> Refresh dashboard</Button>;
+}
+
+function useDashboardQuotes(ids: readonly string[]): DashboardQuote[] {
+  const feed = useOwnerQuoteFeed();
+  return ids.map((id) => {
+    const { symbol, name } = ownerInstrument(id);
+    const quote = feed?.quotes.get(id);
+    return { symbol, name, price: quote?.price, changePercent: quote?.changePercent,
+      status: feed ? ownerQuoteRowStatus(feed, id) : undefined };
+  });
+}
+
+function OwnerDashboardIndices() {
+  const indices = useDashboardQuotes(ownerMarketIndexIds);
+  return <MarketStrip indices={indices} label="Zerodha market indices" />;
+}
+
+function OwnerDashboardWatchlist({ ids }: { ids: string[] }) {
+  const quotes = useDashboardQuotes(ids.filter(isInstrumentId));
+  return <Watchlist quotes={quotes} description="Saved in this browser · Zerodha quotes" empty="Your watchlist is empty. Add an instrument in Markets." />;
 }

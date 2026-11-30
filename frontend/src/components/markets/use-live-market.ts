@@ -1,18 +1,16 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { checkMarketStreamSession, marketStreamUrl, parseMarketFrame, type FeedState, type MarketStreamFrame, type MarketStreamMode } from "@/lib/api/market-stream";
+import { checkMarketStreamSession, marketStreamCloseAction, marketStreamRetryDelay, marketStreamTimeout, marketStreamUrl, parseMarketFrame, type FeedState, type MarketConnection, type MarketStreamFrame, type MarketStreamMode } from "@/lib/api/market-stream";
 import type { ChartRequest } from "./use-market-data";
 
 type Snapshot = Extract<MarketStreamFrame, { type: "snapshot" }>;
 type Update = Extract<MarketStreamFrame, { type: "update" }>;
-type Connection = "connecting" | "connected" | "reconnecting" | "disconnected" | "signed-out" | "forbidden";
+type Connection = MarketConnection;
 type LiveMarket = { connection: Connection; feed?: FeedState; snapshot?: Snapshot };
 export type LiveMarketView = LiveMarket & { retry: () => void };
 
-const retryDelays = [1500, 3500, 7000];
 const quoteStaleAfter = 30_000;
-const streamTimeout = 45_000;
 const connecting: LiveMarket = { connection: "connecting" };
 
 function updateSnapshot(snapshot: Snapshot, update: Update): Snapshot {
@@ -79,22 +77,24 @@ export function useLiveMarket(enabled: boolean, instrumentId: string, request: C
       if (abort.signal.aborted) return;
       if (session === "signed-out" || session === "forbidden") return stop(session);
       if (session === "eligible") return scheduleReconnect();
-      if (attempt >= retryDelays.length) return publish("disconnected");
-      retryTimer = setTimeout(() => void revalidateSession(attempt + 1), retryDelays[attempt]);
+      const delay = marketStreamRetryDelay(attempt);
+      if (delay === undefined) return publish("disconnected");
+      retryTimer = setTimeout(() => void revalidateSession(attempt + 1), delay);
     }
 
     function scheduleReconnect() {
-      if (attempts >= retryDelays.length) return publish("disconnected");
-      retryTimer = setTimeout(connect, retryDelays[attempts++]);
+      const delay = marketStreamRetryDelay(attempts++);
+      if (delay === undefined) return publish("disconnected");
+      retryTimer = setTimeout(connect, delay);
     }
 
     function reconnect(code: number) {
-      if (code === 4401) return stop("signed-out");
-      if (code === 4403) return stop("forbidden");
-      if (code !== 1006 && code !== 1012 && code !== 1013) return publish("disconnected");
+      const action = marketStreamCloseAction(code);
+      if (action === "signed-out" || action === "forbidden") return stop(action);
+      if (action === "disconnected") return publish(action);
 
       publish("reconnecting");
-      if (code === 1006) void revalidateSession();
+      if (action === "check-session") void revalidateSession();
       else scheduleReconnect();
     }
 
@@ -118,7 +118,7 @@ export function useLiveMarket(enabled: boolean, instrumentId: string, request: C
         return;
       }
       socket = connection;
-      watchdog = setTimeout(() => disconnect(connection, 1006), streamTimeout);
+      watchdog = setTimeout(() => disconnect(connection, 1006), marketStreamTimeout);
 
       connection.onclose = ({ code }) => disconnect(connection, code);
       connection.onmessage = ({ data }) => {
@@ -137,7 +137,7 @@ export function useLiveMarket(enabled: boolean, instrumentId: string, request: C
           else snapshot = updateSnapshot(snapshot, frame);
         }
         lastFrameAt = Date.now();
-        if (lastFrameAt - snapshotReceivedAt >= streamTimeout) attempts = 0;
+        if (lastFrameAt - snapshotReceivedAt >= marketStreamTimeout) attempts = 0;
         publish("connected");
       };
     }
@@ -145,7 +145,7 @@ export function useLiveMarket(enabled: boolean, instrumentId: string, request: C
     connect();
     const freshnessTimer = setInterval(() => {
       if (!socket || !receivedSnapshot) return;
-      if (Date.now() - lastFrameAt >= streamTimeout) disconnect(socket, 1006);
+      if (Date.now() - lastFrameAt >= marketStreamTimeout) disconnect(socket, 1006);
       else publish(lastConnection);
     }, 5000);
 

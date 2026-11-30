@@ -686,17 +686,19 @@ def test_simulated_order_ids_do_not_repeat_across_brokers(clock: FakeClock) -> N
 
     async def scenario() -> None:
         def order(tag: str) -> BrokerOrder:
-            return BrokerOrder(tag, "NSE:SBIN", "BUY", 1, 10000, "MIS", "IOC")
+            return BrokerOrder(tag, "NSE:SBIN", "BUY", 1, 9000, "MIS", "DAY")
 
+        for broker in (first, second):
+            broker.set_quote("NSE:SBIN", 9900, 10000)  # a DAY bid below the market rests open
         old = (await first.place(order("FSOLD"))).broker_order_id
         new = (await second.place(order("FSNEW"))).broker_order_id
         assert old != new
+        before = await second.order_state(new)
+        assert before is not None and before.status == "open"
         assert await second.order_state(old) is None  # an old id never reads a new order
         with pytest.raises(BrokerRejected):
             await second.cancel(old)
-        assert (
-            await second.order_state(new) is not None
-        )  # and cancelling it left the new order alone
+        assert await second.order_state(new) == before  # cancelling it left the new order alone
 
     asyncio.run(scenario())
 

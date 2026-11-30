@@ -1,0 +1,266 @@
+"""The Kite order broker against a fake Kite API (no network)."""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from app.live.broker import BrokerOrder, BrokerRejected, BrokerUnknown
+from app.live.kite import KiteOrderBroker
+from tests.conftest import SettingsFactory
+from tests.fake_kite import FakeKite
+from tests.support import FakeClock
+
+SBIN = "NSE:SBIN"
+TAG = "TRD0123456789ABCDEF"[:20]
+
+
+def order(**kw: Any) -> BrokerOrder:
+    values: dict[str, Any] = {
+        "tag": TAG,
+        "instrument_id": SBIN,
+        "side": "BUY",
+        "quantity": 1,
+        "limit_price_paise": 40_050,
+        "product": "MIS",
+        "validity": "IOC",
+    }
+    values.update(kw)
+    return BrokerOrder(**values)
+
+
+@pytest.fixture
+def kite(tmp_path: Path) -> tuple[KiteOrderBroker, FakeKite]:
+    clock = FakeClock()
+    fake = FakeKite(clock)
+    fake.quotes[SBIN] = (400.00, 400.50)
+    token = tmp_path / "token"
+    token.write_text("secret-access-token\n")
+    broker = KiteOrderBroker(
+        api_key="KEY", token_file=str(token), clock=clock, transport=fake.transport()
+    )
+    return broker, fake
+
+
+async def test_place_sends_one_regular_limit_ioc_order_and_returns_the_id(
+    kite: tuple[KiteOrderBroker, FakeKite],
+) -> None:
+    broker, fake = kite
+    placed = await broker.place(order())
+    assert placed.broker_order_id in fake.orders
+    row = fake.orders[placed.broker_order_id]
+    assert (row["order_type"], row["validity"], row["product"], row["price"]) == (
+        "LIMIT",
+        "IOC",
+        "MIS",
+        400.5,
+    )
+    assert row["tag"] == TAG
+    assert fake.requests == [("POST", "/orders/regular")]
+    assert fake.auth_headers == ["token KEY:secret-access-token"]
+
+
+@pytest.mark.parametrize("behaviour", ["reject", "429"])
+async def test_a_definite_refusal_is_a_rejection(
+    kite: tuple[KiteOrderBroker, FakeKite], behaviour: str
+) -> None:
+    broker, fake = kite
+    fake.place_script.append(behaviour)
+    with pytest.raises(BrokerRejected):
+        await broker.place(order())
+
+
+@pytest.mark.parametrize("behaviour", ["500", "timeout", "timeout_lost", "no_id"])
+async def test_anything_unclear_is_an_unknown_outcome_never_a_resend(
+    kite: tuple[KiteOrderBroker, FakeKite], behaviour: str
+) -> None:
+    broker, fake = kite
+    fake.place_script.append(behaviour)
+    with pytest.raises(BrokerUnknown):
+        await broker.place(order())
+    assert [r for r in fake.requests if r[0] == "POST"] == [("POST", "/orders/regular")]
+
+
+async def test_a_timed_out_order_is_found_by_its_tag(
+    kite: tuple[KiteOrderBroker, FakeKite],
+) -> None:
+    broker, fake = kite
+    fake.place_script.append("timeout")
+    with pytest.raises(BrokerUnknown):
+        await broker.place(order())
+    found = await broker.find_by_tag(TAG)
+    assert len(found) == 1
+    assert found[0].state.status == "complete"
+    assert found[0].state.filled_quantity == 1
+    assert found[0].state.average_price_paise == 40_050
+    assert await broker.find_by_tag("OTHER") == []
+
+
+async def test_a_missing_or_empty_token_sends_nothing_and_is_a_rejection(
+    kite: tuple[KiteOrderBroker, FakeKite], tmp_path: Path
+) -> None:
+    broker, fake = kite
+    (tmp_path / "token").write_text("")
+    with pytest.raises(BrokerRejected):
+        await broker.place(order())
+    (tmp_path / "token").unlink()
+    with pytest.raises(BrokerRejected):
+        await broker.place(order())
+    assert fake.requests == []
+
+
+async def test_a_dead_token_on_a_lookup_is_never_read_as_no_such_order(
+    kite: tuple[KiteOrderBroker, FakeKite],
+) -> None:
+    broker, fake = kite
+    placed = await broker.place(order())
+    assert await broker.order_state("999") is None  # Kite: 400 for an unknown id
+    fake.error_status = 403  # the token expired
+    with pytest.raises(BrokerUnknown):
+        await broker.order_state(placed.broker_order_id)
+
+
+async def test_order_state_maps_kite_statuses(kite: tuple[KiteOrderBroker, FakeKite]) -> None:
+    broker, fake = kite
+    placed = await broker.place(order())
+    state = await broker.order_state(placed.broker_order_id)
+    assert state is not None
+    assert (state.status, state.filled_quantity, state.average_price_paise) == (
+        "complete",
+        1,
+        40_050,
+    )
+    fake.place_script.append("no_fill")
+    unfilled = await broker.place(order(tag="TRDX"))
+    cancelled = await broker.order_state(unfilled.broker_order_id)
+    assert cancelled is not None
+    assert (cancelled.status, cancelled.filled_quantity, cancelled.average_price_paise) == (
+        "cancelled",
+        0,
+        None,
+    )
+
+
+async def test_cancel_refusals_are_rejections(kite: tuple[KiteOrderBroker, FakeKite]) -> None:
+    broker, _ = kite
+    placed = await broker.place(order())
+    with pytest.raises(BrokerRejected):  # already complete
+        await broker.cancel(placed.broker_order_id)
+
+
+async def test_quote_reads_the_top_of_the_book_in_paise(
+    kite: tuple[KiteOrderBroker, FakeKite],
+) -> None:
+    broker, fake = kite
+    quote = await broker.quote(SBIN)
+    assert (quote.bid_paise, quote.ask_paise) == (40_000, 40_050)
+    assert quote.as_of.utcoffset() is not None
+    fake.quotes[SBIN] = (0.0, 400.5)  # no bids: unusable
+    with pytest.raises(BrokerUnknown):
+        await broker.quote(SBIN)
+    with pytest.raises(BrokerUnknown):
+        await broker.quote("NSE:NOPE")
+
+
+async def test_net_position_sums_the_matching_product(
+    kite: tuple[KiteOrderBroker, FakeKite],
+) -> None:
+    broker, fake = kite
+    assert await broker.net_position(SBIN, "MIS") == 0
+    await broker.place(order())
+    assert await broker.net_position(SBIN, "MIS") == 1
+    assert await broker.net_position(SBIN, "CNC") == 0
+    fake.positions[("SBIN", "MIS")] = -2
+    assert await broker.net_position(SBIN, "MIS") == -2
+
+
+async def test_only_nse_symbols_are_accepted(kite: tuple[KiteOrderBroker, FakeKite]) -> None:
+    broker, fake = kite
+    for bad in ("BSE:SBIN", "NSE:", "SBIN", "NSE:SB IN", "NSE:SBIN;x"):
+        with pytest.raises(BrokerRejected):
+            await broker.place(order(instrument_id=bad))
+    assert fake.requests == []
+
+
+async def test_a_network_error_is_unknown(tmp_path: Path) -> None:
+    token = tmp_path / "t"
+    token.write_text("x")
+
+    def boom(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down")
+
+    broker = KiteOrderBroker(
+        api_key="K",
+        token_file=str(token),
+        clock=FakeClock(),
+        transport=httpx.MockTransport(boom),
+    )
+    with pytest.raises(BrokerUnknown):
+        await broker.place(order())
+
+
+async def test_keep_warm_calls_a_cheap_endpoint_and_closes_cleanly(
+    kite: tuple[KiteOrderBroker, FakeKite],
+) -> None:
+    import asyncio
+
+    broker, fake = kite
+    broker.start_keep_warm(0.01)
+    await asyncio.sleep(0.1)
+    await broker.aclose()
+    assert ("GET", "/user/profile") in fake.requests
+    assert all(method == "GET" for method, _ in fake.requests)  # warming never writes
+
+
+# --- settings -----------------------------------------------------------------
+
+
+def kite_settings(make_settings: SettingsFactory, **kw: Any) -> Any:
+    values: dict[str, Any] = {
+        "live_orders_enabled": True,
+        "live_orders_owner_user_id": uuid.uuid4(),
+        "live_allowed_instruments": [SBIN],
+        "live_broker": "kite",
+        "kite_api_key": "k",
+        "kite_access_token_file": "/run/finshot/kite-token",
+        "live_kite_orders_acknowledged": True,
+    }
+    values.update(kw)
+    return make_settings(**values)
+
+
+def test_kite_orders_need_the_separate_acknowledgement(make_settings: SettingsFactory) -> None:
+    assert kite_settings(make_settings).live_broker == "kite"
+    with pytest.raises(ValidationError, match="ACKNOWLEDGED"):
+        kite_settings(make_settings, live_kite_orders_acknowledged=False)
+
+
+def test_kite_needs_credentials_even_with_orders_off(make_settings: SettingsFactory) -> None:
+    with pytest.raises(ValidationError, match="KITE_API_KEY"):
+        kite_settings(make_settings, live_orders_enabled=False, kite_api_key=None)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"live_max_quantity": 6},
+        {"live_max_order_value_paise": 200_001},
+        {"live_max_orders_per_day": 11},
+        {"live_allowed_instruments": ["BSE:SBIN"]},
+    ],
+)
+def test_kite_caps_have_hard_ceilings(
+    make_settings: SettingsFactory, override: dict[str, Any]
+) -> None:
+    with pytest.raises(ValidationError):
+        kite_settings(make_settings, **override)
+
+
+def test_the_default_kite_caps_are_the_tight_test_caps(make_settings: SettingsFactory) -> None:
+    settings = kite_settings(make_settings)
+    assert (settings.live_max_quantity, settings.live_max_order_value_paise) == (1, 50_000)

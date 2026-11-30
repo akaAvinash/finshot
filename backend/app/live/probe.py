@@ -356,7 +356,15 @@ class LiveProbeService:
             raise
         except Exception:
             logger.exception("live_probe_failed", probe_id=str(probe_id))
-            await self._fail_if_active(user_id, probe_id)
+            try:
+                await self._fail_if_active(user_id, probe_id)
+            except Exception:
+                # The cleanup failed too (typically the database is down), so the worker
+                # is about to end with the probe still active. Recover in the background
+                # until the probe is ended; restart recovery alone would leave an open
+                # position unmanaged until the next boot. Nothing is sent from here.
+                logger.exception("live_probe_cleanup_failed", probe_id=str(probe_id))
+                self.retry_recovery()
 
     async def _fail_if_active(
         self, user_id: uuid.UUID, probe_id: uuid.UUID, *, wait_for_kill_switch: bool = True

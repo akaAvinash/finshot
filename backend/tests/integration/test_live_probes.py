@@ -818,6 +818,39 @@ def test_a_failed_outcome_write_and_lookup_still_end_the_probe_through_retried_r
     assert kill_state(browser)["engaged"] is True
 
 
+def test_a_worker_whose_cleanup_also_fails_hands_the_probe_to_background_recovery(
+    live: Callable[..., LiveSetup],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(probe_module.asyncio, "sleep", _fast_sleep)
+    browser, broker, client = setup(live)
+    _, probes, _ = hooked(client)
+    real_cleanup = probes._fail_if_active
+    cleanup_calls: list[int] = []
+
+    async def broken_flow(*_args: Any, **_kw: Any) -> None:
+        raise RuntimeError("database unavailable")
+
+    async def flaky_cleanup(*args: Any, **kw: Any) -> Any:
+        cleanup_calls.append(1)
+        if len(cleanup_calls) == 1:
+            raise RuntimeError("database unavailable")
+        return await real_cleanup(*args, **kw)
+
+    probes._flow = broken_flow
+    probes._fail_if_active = flaky_cleanup
+    _gate(client)
+    probe_id = start(browser).json()["probeId"]
+    for _ in range(100):
+        got = browser.get(f"{PROBES}/{probe_id}").json()
+        if got["state"] == "exit_failed":
+            break
+        time.sleep(0.05)
+    assert got["state"] == "exit_failed"  # ended by recovery, not by the next restart
+    assert kill_state(browser)["engaged"] is True
+    assert broker.place_calls == 1  # recovery never sends anything
+
+
 def test_ordinary_entries_are_blocked_while_probe_recovery_is_pending(
     live: Callable[..., LiveSetup],  # noqa: F811
 ) -> None:

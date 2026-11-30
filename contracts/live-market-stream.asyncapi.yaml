@@ -1,10 +1,15 @@
 asyncapi: 3.1.0
 info:
   title: FinShot owner market stream
-  version: 0.1.0-draft
+  version: 0.2.0-draft
   description: |
-    Proposed read-only WebSocket for the FinShot Markets chart.
+    Read-only WebSockets for the FinShot owner market pilot: one for the
+    Markets chart (ownerMarket) and one for many live quotes at once, such
+    as a watchlist plus the overview indices (ownerQuotes).
     The existing public snapshot routes stay on demo data during the owner pilot.
+
+    Changes in 0.2.0-draft: adds the ownerQuotes channel and the optional
+    MarketStatus reason. The ownerMarket channel is otherwise unchanged.
 defaultContentType: application/json
 channels:
   ownerMarket:
@@ -38,7 +43,9 @@ channels:
       Recheck the session using the HTTP auth API before retrying 1006,
       and stop automatic retries if the session is invalid or the bounded
       retry budget is exhausted. The MarketStatus message describes the
-      upstream feed and never signals a session or authorization change.
+      upstream feed and never signals a FinShot session or authorization
+      change. Its optional reason only explains an unavailable upstream
+      feed, such as an ended broker token.
 
       The first data message after each connection is a snapshot. Subsequent
       updates carry the latest quote and candle for the same selection. Both
@@ -74,11 +81,75 @@ channels:
         $ref: '#/components/messages/MarketUpdate'
       status:
         $ref: '#/components/messages/MarketStatus'
+  ownerQuotes:
+    address: /api/v1/market/stream
+    description: |
+      Live quotes for many instruments on one connection, for the Markets
+      watchlist and overview and the Dashboard index bar and watchlist. It
+      shares the ownerMarket URL, so the existing ingress route serves it;
+      the query selects the channel: instrumentIds here, instrumentId plus
+      timeframe for ownerMarket. The browser opens one same-origin WSS
+      connection per page with every instrument it shows, for example
+      `/api/v1/market/stream?instrumentIds=NSE:NIFTY50,NSE:BANKNIFTY,NSE:RELIANCE`. To change the
+      set, it closes the socket and opens another one with the new list.
+      The browser sends no application messages.
+
+      Access, Origin, session and owner checks, upgrade denials, close codes,
+      session rechecks, slow-client handling and reconnect rules are the same
+      as for ownerMarket, with these differences:
+
+      - instrumentIds is required: 1 to 100 comma-separated, unique,
+        well-formed instrument ids (InstrumentId pattern), with no other
+        query parameter (mixing in instrumentId or timeframe included).
+        Anything else is rejected before upgrade with 400.
+        A well-formed id that is not in the catalog is not an error: it is
+        listed in the snapshot's unknown and never receives quotes.
+      - Each connection counts once toward the server's connection cap,
+        whatever the number of instruments. The cap is shared with
+        ownerMarket connections; at the cap the upgrade is rejected with 503.
+      - The upstream feed state never rejects the upgrade. When the feed can
+        serve one, the first data frame is a snapshot. When it cannot (for
+        example the Zerodha token ended), the server sends a status frame
+        with state unavailable (reason brokerSessionEnded when the broker
+        refused the authorization), keeps the connection open, and sends
+        the snapshot as soon as the feed recovers. A quotes frame never
+        precedes the snapshot.
+      - After the snapshot, quotes frames carry each changed instrument's
+        newest quote as ticks arrive, with no polling interval. Status frames
+        follow the same rules as on ownerMarket.
+
+      A reconnect loads a fresh snapshot to cover any gap. The quotes are the
+      same read-only Zerodha market data as ownerMarket: no orders, and no
+      broker frames are relayed.
+    bindings:
+      ws:
+        bindingVersion: '0.1.0'
+        method: GET
+        query:
+          type: object
+          additionalProperties: false
+          required: [instrumentIds]
+          properties:
+            instrumentIds:
+              type: string
+              description: 1 to 100 unique InstrumentId values joined with commas, no spaces.
+              minLength: 1
+    messages:
+      snapshot:
+        $ref: '#/components/messages/QuotesSnapshot'
+      quotes:
+        $ref: '#/components/messages/QuotesUpdate'
+      status:
+        $ref: '#/components/messages/MarketStatus'
 operations:
   receiveOwnerMarket:
     action: receive
     channel:
       $ref: '#/channels/ownerMarket'
+  receiveOwnerQuotes:
+    action: receive
+    channel:
+      $ref: '#/channels/ownerQuotes'
 components:
   messages:
     MarketSnapshot:
@@ -137,3 +208,61 @@ components:
           sentAt:
             type: string
             format: date-time
+          reason:
+            enum: [brokerSessionEnded]
+            description: |
+              Present only with state unavailable. brokerSessionEnded means
+              the broker rejected or is missing the server's market data
+              authorization (for Zerodha, the daily access token ended or was
+              revoked). The owner fixes it with Brokers > Reconnect; the feed
+              recovers on its own after that, with no client action.
+              Absent when the cause is unknown or temporary.
+    QuotesSnapshot:
+      payload:
+        type: object
+        additionalProperties: false
+        required: [type, source, session, quotes, unknown]
+        properties:
+          type:
+            const: snapshot
+          source:
+            const: market
+          session:
+            $ref: './openapi.yaml#/components/schemas/MarketSession'
+          quotes:
+            type: array
+            maxItems: 100
+            description: |
+              The latest quote for each requested instrument that has one,
+              in no set order. A known instrument without a usable quote yet
+              is left out; its first quote arrives in a later quotes frame.
+            items:
+              $ref: './openapi.yaml#/components/schemas/OwnerQuote'
+          unknown:
+            type: array
+            maxItems: 100
+            description: Requested ids that are valid but not in the instrument catalog. They never receive quotes.
+            items:
+              $ref: './openapi.yaml#/components/schemas/InstrumentId'
+    QuotesUpdate:
+      payload:
+        type: object
+        additionalProperties: false
+        required: [type, session, quotes]
+        properties:
+          type:
+            const: quotes
+          session:
+            $ref: './openapi.yaml#/components/schemas/MarketSession'
+          quotes:
+            type: array
+            minItems: 1
+            maxItems: 100
+            description: |
+              The newest quote for each instrument that changed since the
+              previous frame, at most one per instrument. Ticks that arrive
+              together are coalesced, so a client applies every entry and
+              never needs to merge duplicates. Replace the stored quote when
+              asOf is the same or later; ignore an older one.
+            items:
+              $ref: './openapi.yaml#/components/schemas/OwnerQuote'

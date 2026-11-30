@@ -81,7 +81,7 @@ on staging to build the chart.
   for 10 seconds. Daily bars are dated at the 09:15 IST open. Candles stay in
   memory only (Kite terms 4(b); `docs/DATA_RIGHTS.md`).
 - Instrument tokens are looked up from Kite's NSE instrument list once a day. The
-  catalog is the same 12 instruments as the demo data.
+  stream accepts any NSE equity or index in that list, not only the 12 built-in instruments. The list stays in memory and is refreshed once a day.
 - Daily token: Kite access tokens expire every morning (about 06:00 IST). On the
   server:
 

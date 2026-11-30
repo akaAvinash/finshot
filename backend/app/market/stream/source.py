@@ -67,6 +67,11 @@ class TickSource(Protocol):
         """The catalog instruments this source can stream."""
         ...
 
+    async def has_instrument(self, instrument_id: str) -> bool:
+        """Whether this source can stream `instrument_id`. May load the
+        broker's catalog; raises SourceUnavailableError when it cannot."""
+        ...
+
     async def history(self, instrument_id: str, timeframe: Timeframe) -> list[MarketCandle]:
         """Recent candles, oldest first, ending with the current bar."""
         ...
@@ -103,6 +108,9 @@ class MockTickSource:
 
     def instrument_ids(self) -> frozenset[str]:
         return frozenset(self._listings)
+
+    async def has_instrument(self, instrument_id: str) -> bool:
+        return instrument_id in self._listings
 
     def _current(self, instrument_id: str) -> Tick:
         tick = self._state.get(instrument_id)

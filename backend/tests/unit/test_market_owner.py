@@ -18,7 +18,7 @@ from app.market.owner import (
     quote_from_row,
     search_catalog,
 )
-from app.market.stream.kite import _CANONICAL_IDS, KiteTickSource
+from app.market.stream.kite import _CANONICAL_IDS, KiteTickSource, RawTick
 from app.market.stream.source import SourceUnavailableError
 
 HEADER = (
@@ -33,6 +33,7 @@ ROWS = [
     "5633,22,BAJAJ-AUTO,BAJAJ AUTO,0,,0,0.05,1,EQ,NSE,NSE",
     "100,1,RELIANCE-BE,RELIANCE BE SERIES,0,,0,0.05,1,EQ,NSE,NSE",
     "256265,1001,NIFTY 50,NIFTY 50,0,,0,0,0,EQ,INDICES,NSE",
+    "259849,1015,NIFTY IT,NIFTY IT,0,,0,0,0,EQ,INDICES,NSE",
     "260105,1016,NIFTY BANK,NIFTY BANK,0,,0,0,0,EQ,INDICES,NSE",
     "999,9,RELIANCE24DECFUT,RELIANCE,0,2026-12-31,0,0.05,500,FUT,NFO-FUT,NFO",
     "888,8,GOLDBEES,GOLD ETF,0,,0,0.01,1,EQ,BSE,BSE",
@@ -286,3 +287,61 @@ async def test_the_session_is_read_after_the_upstream_request(tmp_path: Path) ->
     result = await source.owner_quotes(["NSE:RELIANCE"])
     assert result.session.status == "closed"
     assert result.session.opens_at == datetime(2026, 11, 30, 3, 45, tzinfo=UTC)
+
+
+async def test_the_stream_accepts_any_catalog_instrument_not_only_the_built_in_ones(
+    tmp_path: Path,
+) -> None:
+    source = make_source(tmp_path, [], {"data": {}})
+    assert await source.has_instrument("NSE:RELIANCE")  # built in
+    assert await source.has_instrument("NSE:BAJAJ-AUTO")  # only in the broker catalog
+    assert await source.has_instrument("NSE:NIFTYBANK") is False  # the app's id is BANKNIFTY
+    assert await source.has_instrument("NSE:NOSUCH") is False
+
+
+async def test_history_of_a_catalog_instrument_uses_its_own_token(tmp_path: Path) -> None:
+    seen: list[httpx.Request] = []
+    history = {"data": {"candles": [["2026-11-27T09:15:00+0530", 100, 110, 90, 105, 5000]]}}
+    source = make_source(tmp_path, seen, history)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/instruments/NSE":
+            return httpx.Response(200, text=CSV_TEXT)
+        return httpx.Response(200, json=history)
+
+    source._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    candles = await source.history("NSE:BAJAJ-AUTO", "1D")
+    assert len(candles) == 1 and candles[0].close == 105
+    assert any(r.url.path.startswith("/instruments/historical/5633/") for r in seen)
+    # An index that is only in the broker catalog (not one of the built-in four)
+    # is streamed under its normalised id and carries no volume.
+    assert await source.has_instrument("NSE:NIFTYIT")
+    index_candles = await source.history("NSE:NIFTYIT", "1D")
+    assert index_candles[0].volume is None
+    assert any(r.url.path.startswith("/instruments/historical/259849/") for r in seen)
+    assert "NSE:NIFTYIT" not in {"NSE:NIFTY50", "NSE:BANKNIFTY", "NSE:FINNIFTY", "NSE:INDIAVIX"}
+
+
+async def test_live_ticks_of_catalog_only_instruments_are_not_dropped(tmp_path: Path) -> None:
+    source = make_source(tmp_path, [], {"data": {}})
+    await source.has_instrument("NSE:RELIANCE")  # loads the daily catalog
+    assert source._tokens["NSE:BAJAJ-AUTO"] == 5633  # what the ticker subscribes to
+
+    def raw(token: int) -> RawTick:
+        return RawTick(
+            token=token,
+            price=100.0,
+            open=99.0,
+            high=101.0,
+            low=98.0,
+            previous_close=99.5,
+            volume=None,
+            exchange_time=NOW,
+        )
+
+    equity = source._to_tick(raw(5633))
+    index = source._to_tick(raw(259849))
+    assert equity is not None and equity.instrument_id == "NSE:BAJAJ-AUTO"
+    assert index is not None and index.instrument_id == "NSE:NIFTYIT"
+    assert source._to_tick(raw(1)) is None  # a token outside the catalog

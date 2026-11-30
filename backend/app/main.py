@@ -261,6 +261,7 @@ def create_app(
             for worker in workers:
                 with contextlib.suppress(asyncio.CancelledError):
                     await worker
+            await app.state.live_probes.shutdown()  # before the database closes
             await app.state.redis.aclose()
             await app.state.db_engine.dispose()
             logger.info("shutdown")

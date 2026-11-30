@@ -159,7 +159,19 @@ class LiveProbeService:
             product="MIS",
             validity="IOC",
         )
-        result = await self._orders._submit(user_id, buy_key, order, probe=probe, t_start=t0)
+        try:
+            result = await self._orders._submit(user_id, buy_key, order, probe=probe, t_start=t0)
+        except ApiError:
+            # Refused after the reservation but before anything was sent: no position.
+            await self._refuse(key)
+            raise
+        if result.marks is None:
+            # A concurrent start with this key created the probe and owns its run.
+            async with self._sessions() as db:
+                existing = await db.get(LiveProbe, key)
+            if existing is None:
+                raise ApiError(409, "IDEMPOTENCY_CONFLICT", "That Idempotency-Key is in use.")
+            return ProbeStart(self._replay(existing, user_id, digest), 200)
         marks: dict[str, int] = {}
         if result.marks is not None:
             marks = {
@@ -174,6 +186,22 @@ class LiveProbeService:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return ProbeStart(await self._read(key), 202)
+
+    async def _refuse(self, probe_id: uuid.UUID) -> None:
+        async with self._sessions() as db, db.begin():
+            await db.execute(
+                update(LiveProbe)
+                .where(LiveProbe.id == probe_id, LiveProbe.state.in_(PROBE_ACTIVE_STATES))
+                .values(state="refused", failure_code="BUY_REFUSED", updated_at=self._clock())
+            )
+
+    async def shutdown(self) -> None:
+        """Cancel every running probe task and wait for each to record its end,
+        so the database stays open until they have."""
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def _replay(self, row: LiveProbe, user_id: uuid.UUID, digest: str) -> LatencyProbeOut:
         if row.user_id != user_id or row.intent_hash != digest:
@@ -421,8 +449,8 @@ class LiveProbeService:
         """End the probe as exit_failed: engage the kill switch and alert the
         owner. Nothing is retried and nothing is sent."""
         code = code or "EXIT_NOT_DISPATCHED"
+        await self._engage_kill_switch(user_id)  # stop new orders before the state shows failed
         await self._save(probe_id, state="exit_failed", failure_code=code)
-        await self._engage_kill_switch(user_id)
         details: dict[str, object] = {"probe_id": str(probe_id), "failure_code": code}
         if quantity is not None:
             details["quantity"] = quantity

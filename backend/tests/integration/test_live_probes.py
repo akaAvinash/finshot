@@ -12,6 +12,7 @@ import pytest
 
 from app.core.errors import ApiError
 from app.live import probe as probe_module
+from tests.integration.conftest import DB_URL
 from tests.integration.test_live_orders import (
     ASK,
     BID,
@@ -25,7 +26,7 @@ from tests.integration.test_live_orders import (
     order,
     submit,
 )
-from tests.support import Browser, FakeClock
+from tests.support import Browser, FakeClock, db_rows
 
 pytestmark = pytest.mark.integration
 
@@ -472,6 +473,67 @@ def test_a_restart_ends_an_in_flight_probe_as_exit_failed(
     assert alerts.names == ["PROBE_EXIT_FAILED"]
     assert broker.place_calls == 1  # the position is left for the owner to exit
     client.portal.call(lambda: gate.set())  # type: ignore[union-attr]
+
+
+def test_a_buy_refused_at_dispatch_ends_the_probe_refused(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, broker, client = setup(live)
+    orders, _, alerts = hooked(client)
+
+    async def refuse(*_args: Any, **_kw: Any) -> None:
+        raise ApiError(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
+
+    orders._check_dispatch = refuse
+    response = start(browser)
+    assert (response.status_code, code(response)) == (403, "LIVE_KILL_SWITCH_ENGAGED")
+    assert broker.place_calls == 0
+    rows = db_rows(DB_URL or "", "SELECT state, failure_code FROM live_probes")
+    assert [(r["state"], r["failure_code"]) for r in rows] == [("refused", "BUY_REFUSED")]
+    assert alerts.names == []
+
+
+def test_a_running_probe_counts_its_exit_against_the_daily_limit(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, _, client = setup(live, live_max_orders_per_day=3)
+    gate = _gate(client)
+    start(browser)  # buy sent; the sell has no row yet but is already spoken for
+    again = arm(browser)  # 1 buy row + 1 outstanding exit used, so 1 of 3 remains
+    assert again.status_code == 200
+    assert again.json()["ordersRemaining"] == 1
+    client.portal.call(lambda: gate.set())  # type: ignore[union-attr]
+
+
+def _gate(client: Any) -> Any:
+    import asyncio
+
+    probes = client.app.state.live_probes
+    gate = asyncio.Event()
+
+    async def hold(_seconds: float) -> None:
+        await gate.wait()
+
+    probes._sleep = hold
+    return gate
+
+
+def test_shutdown_ends_a_holding_probe_before_the_database_closes(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, _, client = setup(live)
+    _, probes, alerts = hooked(client)
+    _gate(client)
+    probe_id = start(browser).json()["probeId"]
+    for _ in range(100):
+        if browser.get(f"{PROBES}/{probe_id}").json()["state"] == "holding":
+            break
+        time.sleep(0.05)
+    client.portal.call(probes.shutdown)  # type: ignore[union-attr]
+    got = browser.get(f"{PROBES}/{probe_id}").json()
+    assert (got["state"], got["failureCode"]) == ("exit_failed", "EXIT_NOT_DISPATCHED")
+    assert kill_state(browser)["engaged"] is True
+    assert alerts.names == ["PROBE_EXIT_FAILED"]
 
 
 # --------------------------------------------------------------------------- access

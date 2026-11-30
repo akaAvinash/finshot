@@ -182,7 +182,17 @@ class LiveOrderService:
                 LiveSubmission.created_at >= self._ist_day_start(now),
             )
         )
-        return int(result.scalar_one())
+        # A running probe's exit is already counted: its sell has no row yet.
+        exits = await db.execute(
+            select(func.count())
+            .select_from(LiveProbe)
+            .where(
+                LiveProbe.user_id == user_id,
+                LiveProbe.state.in_(PROBE_ACTIVE_STATES),
+                LiveProbe.sell_client_order_id.is_(None),
+            )
+        )
+        return int(result.scalar_one()) + int(exits.scalar_one())
 
     def _audit(
         self,
@@ -569,6 +579,7 @@ class LiveOrderService:
     ) -> tuple[int, datetime]:
         settings = self._settings
         await self._lock_account(db, user_id)
+        now = self._clock()  # the lock may have waited: judge the window on a fresh clock
         if await db.get(LiveSubmission, row.id) is not None:
             raise _AlreadyReserved
         if exit_leg:

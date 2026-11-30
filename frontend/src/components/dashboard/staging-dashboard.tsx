@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ChartNoAxesColumnIncreasing, Crosshair, RefreshCw, TrendingUp, Wallet } from "lucide-react";
 import { DashboardSkeleton, DataState } from "@/components/data-state";
 import { PageHeading } from "@/components/page-heading";
@@ -9,24 +9,30 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Status } from "@/components/ui/status";
 import { getDashboardEquity, getDashboardReport, type DashboardPaperData, type PaperEquity } from "@/lib/api/dashboard-client";
+import { isInstrumentId } from "@/lib/api/market-client";
 import type { PaperReport } from "@/lib/api/paper-report-types";
 import { dashboardDate, dashboardLedger } from "@/lib/dashboard-ledger";
 import { formatInr, formatSnapshotDate } from "@/lib/format";
+import { ownerInstrument, ownerMarketIndexIds } from "@/lib/market/owner-instruments";
 import { useWatchlist } from "@/lib/market/watchlist";
 import { MarketSession } from "../markets/market-summary";
 import { useMarketSnapshot } from "../markets/use-market-data";
+import { latestOwnerQuoteAt, ownerQuoteBatch, ownerQuoteStatus, useOwnerMarketQuotes } from "../markets/use-owner-market-quotes";
 import { PortfolioChart } from "./portfolio-chart";
-import { MarketStrip, MetricGrid, RecentActivity, Watchlist } from "./snapshot-cards";
+import { MarketStrip, MetricGrid, RecentActivity, Watchlist, type DashboardQuote } from "./snapshot-cards";
 
 type PaperLoad<T> = DashboardPaperData<T> | { status: "loading" };
 
-export function StagingDashboard({ today: initialDate }: { today: string }) {
-  const { snapshot, retry } = useMarketSnapshot("staging");
+export function StagingDashboard({ today: initialDate, ownerQuotes }: { today: string; ownerQuotes: boolean }) {
+  const { snapshot, retry } = useMarketSnapshot("staging", !ownerQuotes);
   const [report, setReport] = useState<PaperLoad<PaperReport>>({ status: "loading" });
   const [equity, setEquity] = useState<PaperLoad<PaperEquity>>({ status: "loading" });
   const [revision, setRevision] = useState(0);
   const [today, setToday] = useState(initialDate);
   const watchlist = useWatchlist();
+  const ownerMarket = useOwnerMarketQuotes(ownerQuotes ? ownerQuoteBatch([...ownerMarketIndexIds, ...watchlist]) : "");
+  const marketStatus = ownerQuotes ? ownerMarket.result.status : snapshot.status;
+  const retryMarket = ownerQuotes ? ownerMarket.retry : retry;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -47,26 +53,46 @@ export function StagingDashboard({ today: initialDate }: { today: string }) {
     setToday(dashboardDate(new Date()));
   }
 
-  const market = snapshot.status === "ready" ? snapshot.data : null;
-  const instruments = market?.instruments ?? [];
+  const market = !ownerQuotes && snapshot.status === "ready" ? snapshot.data : null;
+  const exchange = ownerQuotes && ownerMarket.result.status === "ready" ? ownerMarket.result.data : undefined;
+  const ownerById = new Map(exchange?.quotes.map((quote) => [quote.instrumentId, quote]));
+
+  function ownerRow(id: string): DashboardQuote {
+    const { symbol, name } = ownerInstrument(id);
+    const quote = ownerById.get(id);
+    if (!quote || !exchange) return { symbol, name, status: marketStatus === "loading" ? "Loading quote…" : "Quote unavailable" };
+
+    const status = ownerQuoteStatus(quote, exchange.session, ownerMarket.now);
+    return { symbol, name, price: quote.price, changePercent: quote.changePercent, status: status === "Stale quote" ? status : undefined };
+  }
+
+  const instruments = market?.instruments;
   const byId = new Map(market?.overview.quotes.map((quote) => [quote.instrumentId, quote]));
-  const quotes = instruments.flatMap(({ id, symbol, name, kind }) => {
+  const quotes = (instruments ?? []).flatMap(({ id, symbol, name, kind }) => {
     const quote = byId.get(id);
     return quote ? [{ id, symbol, name, kind, price: quote.price, changePercent: quote.changePercent }] : [];
   });
-  const symbols = new Map(instruments.map(({ id, symbol }) => [id, symbol]));
-  const indices = quotes.filter(({ kind }) => kind === "index");
-  const savedQuotes = watchlist.flatMap((id) => {
+  const indices = ownerQuotes ? ownerMarketIndexIds.map(ownerRow) : quotes.filter(({ kind }) => kind === "index");
+  const savedQuotes = ownerQuotes ? watchlist.filter(isInstrumentId).map(ownerRow) : watchlist.flatMap((id) => {
     const quote = quotes.find((item) => item.id === id);
     return quote ? [quote] : [];
   });
   const paperReport = report.status === "ready" && report.data.reconciliation?.status !== "mismatch" ? report.data : null;
-  const ledger = paperReport && dashboardLedger(paperReport, today, symbols);
+  const ledger = useMemo(() => {
+    if (!paperReport) return null;
+    const symbols = new Map(instruments?.map(({ id, symbol }) => [id, symbol]));
+    if (ownerQuotes) {
+      for (const { instrument } of paperReport.journal) {
+        if (isInstrumentId(instrument) && !symbols.has(instrument)) symbols.set(instrument, ownerInstrument(instrument).symbol);
+      }
+    }
+    return dashboardLedger(paperReport, today, symbols);
+  }, [instruments, ownerQuotes, paperReport, today]);
   const dayPnl = ledger?.dayPnl ?? null;
   const monthPnl = ledger?.monthPnl ?? null;
   const closedTrades = paperReport?.summary.closedTrades ?? 0;
   const winningTrades = paperReport?.summary.winningTrades ?? 0;
-  const loading = snapshot.status === "loading" || report.status === "loading" || equity.status === "loading";
+  const loading = marketStatus === "loading" || report.status === "loading" || equity.status === "loading";
   const missingSession = report.status === "unauthenticated" || equity.status === "unauthenticated";
   const mismatch = report.status === "ready" && report.data.reconciliation?.status === "mismatch";
   const reportFailed = report.status === "error" || mismatch;
@@ -76,15 +102,20 @@ export function StagingDashboard({ today: initialDate }: { today: string }) {
       <PageHeading title="Trading overview" description="Paper performance and Indian market activity from the staging API."
         actions={<>
           <Status tone="accent" dot>Paper demo</Status>
-          <Button variant="outline" disabled={loading} onClick={() => { retry(); reloadPaper(); }}>
+          <Button variant="outline" disabled={loading} onClick={() => { retryMarket(); reloadPaper(); }}>
             <RefreshCw aria-hidden /> Refresh dashboard
           </Button>
         </>} />
 
-      {snapshot.status === "loading" && <p role="status" className="text-sm text-muted-foreground">Loading market snapshot…</p>}
-      {snapshot.status === "error" && <DataState error title="Market snapshot could not load"
-        description="The market API is unavailable. Paper data can still load."
-        action={<Button variant="outline" onClick={retry}>Retry market data</Button>} />}
+      {marketStatus === "loading" && <p role="status" className="text-sm text-muted-foreground">{ownerQuotes ? "Loading market quotes…" : "Loading market snapshot…"}</p>}
+      {marketStatus === "error" && <DataState error title={ownerQuotes ? "Market quotes could not load" : "Market snapshot could not load"}
+        description={ownerQuotes && ownerMarket.result.status === "error" ? ownerMarket.result.message : "The market API is unavailable. Paper data can still load."}
+        action={<Button variant="outline" onClick={retryMarket}>Retry market data</Button>} />}
+      {ownerQuotes && <div className="space-y-3">
+        <p className="text-xs text-muted-foreground">Zerodha quotes · Refresh about every 15 seconds</p>
+        {exchange && <MarketSession session={exchange.session} source={exchange.source} asOf={latestOwnerQuoteAt(exchange.quotes)} />}
+        <MarketStrip indices={indices} label="Zerodha market indices" />
+      </div>}
       {market && <div className="space-y-3">
         <MarketSession {...market.overview} />
         {indices.length > 0 ? <MarketStrip indices={indices} label={market.overview.source === "demo" ? "Backend demo market indices" : "Market indices"} />
@@ -126,7 +157,9 @@ export function StagingDashboard({ today: initialDate }: { today: string }) {
             </div>
           </> : <p className="mt-5 text-sm text-muted-foreground">No realised P&amp;L history to display.</p>}
         </Card>
-        {market && <Watchlist quotes={savedQuotes} description="Saved in this browser · Market API quotes" empty="No saved instruments have quotes in this snapshot." />}
+        {(ownerQuotes || market) && <Watchlist quotes={savedQuotes}
+          description={ownerQuotes ? "Saved in this browser · Zerodha quotes" : "Saved in this browser · Market API quotes"}
+          empty={ownerQuotes ? "Your watchlist is empty. Add an instrument in Markets." : "No saved instruments have quotes in this snapshot."} />}
       </div>
       {ledger && <RecentActivity trades={ledger.recentTrades} paper />}
     </div>

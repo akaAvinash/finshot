@@ -28,6 +28,11 @@ export function ownerQuoteStatus(quote: OwnerQuote, session: MarketSession, now:
   return now - Date.parse(quote.asOf) >= 30_000 ? "Stale quote" : "Latest exchange quote";
 }
 
+export function latestOwnerQuoteAt(quotes: OwnerQuote[]) {
+  return quotes.reduce<string | undefined>((latest, { asOf }) =>
+    !latest || Date.parse(asOf) > Date.parse(latest) ? asOf : latest, undefined);
+}
+
 export function useOwnerMarketQuotes(batch: string) {
   const [revision, setRevision] = useState(0);
   const [now, setNow] = useState(0);

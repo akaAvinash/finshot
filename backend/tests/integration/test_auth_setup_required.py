@@ -29,6 +29,11 @@ EXEMPT = {
     "loginWithTotp",
     "loginWithRecoveryCode",
     "redeemTesterInvite",
+    # Owner market reads: the contract puts 404 NOT_FOUND (feed off) before 401
+    # and answers a session pending setup with MARKET_OWNER_FORBIDDEN, not
+    # TOTP_SETUP_REQUIRED. test_owner_market.py covers that order of checks.
+    "getOwnerMarketQuotes",
+    "searchOwnerInstruments",
 }
 FILL = {
     "sessionId": "00000000-0000-0000-0000-000000000001",

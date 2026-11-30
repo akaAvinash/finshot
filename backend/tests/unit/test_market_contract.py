@@ -35,7 +35,9 @@ def market_operations(contract: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {
         path: operations["get"]
         for path, operations in contract["paths"].items()
-        if path.startswith(f"{MARKET}/")
+        # The owner-only live routes (batched quotes, instrument search) have
+        # their own contract tests with the owner market feed.
+        if path.startswith(f"{MARKET}/") and not path.startswith(f"{MARKET}/owner/")
     }
 
 
@@ -89,6 +91,8 @@ def test_contract_lists_three_read_only_market_operations(contract: dict[str, An
     for path, operations in contract["paths"].items():
         if path.startswith(f"{MARKET}/"):
             assert set(operations) == {"get"}, path
+    owner = {path for path in contract["paths"] if path.startswith(f"{MARKET}/owner/")}
+    assert owner == {f"{MARKET}/owner/quotes", f"{MARKET}/owner/instruments"}
 
 
 def test_every_market_operation_is_served(contract: dict[str, Any], client: TestClient) -> None:

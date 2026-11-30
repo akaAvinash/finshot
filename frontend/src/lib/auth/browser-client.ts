@@ -41,10 +41,11 @@ async function readCsrf(context?: CsrfContext) {
 
 type AuthWrite = "otp/request" | "otp/verify" | "login/totp" | "login/recovery" | "login/tester" | "totp/enroll" | "totp/confirm" | "totp/recovery-codes" | "step-up" | "logout";
 
-async function writeWithCsrf(path: string, method: "POST" | "PUT" | "DELETE", context?: CsrfContext, body?: object, signal?: AbortSignal) {
+async function writeWithCsrf(path: string, method: "POST" | "PUT" | "DELETE", context?: CsrfContext, body?: object, signal?: AbortSignal, idempotencyKey?: string) {
   function send(token: string) {
     const headers = new Headers({ "X-CSRF-Token": token });
     if (body) headers.set("Content-Type", "application/json");
+    if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
     return requestAccount(path, { method, headers, body: body ? JSON.stringify(body) : undefined, signal });
   }
 
@@ -63,8 +64,8 @@ function postAuth(path: AuthWrite, context?: CsrfContext, body?: Record<string, 
   return writeWithCsrf(`${authRoot}/${path}`, "POST", context, body);
 }
 
-export function writeAccount(path: string, method: "POST" | "PUT" | "DELETE", body?: object, signal?: AbortSignal) {
-  return writeWithCsrf(path, method, "session", body, signal);
+export function writeAccount(path: string, method: "POST" | "PUT" | "DELETE", body?: object, signal?: AbortSignal, idempotencyKey?: string) {
+  return writeWithCsrf(path, method, "session", body, signal, idempotencyKey);
 }
 
 export async function requestEmailCode(phone: string): Promise<EmailChallenge> {
@@ -124,6 +125,7 @@ export async function confirmAuthenticator(code: string) {
 export async function verifyAccountStepUp(code: string) {
   const data = await (await postAuth("step-up", "session", { code })).json();
   if (data?.totpEnabled !== true || !isTimestamp(data.stepUpUntil)) throw new AuthError(502);
+  return data.stepUpUntil;
 }
 
 export async function generateRecoveryCodes(): Promise<string[]> {

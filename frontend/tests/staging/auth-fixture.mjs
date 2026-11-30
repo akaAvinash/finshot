@@ -5,6 +5,7 @@ import { stagingReport, stagingReportCsv } from "./paper-report-fixture.mjs";
 import { stagingCandles, stagingInstruments, stagingOverview } from "./market-fixture.mjs";
 import { createAlertsFixture, isAlertsFixtureRequest } from "./alerts-fixture.mjs";
 import { createWorkspaceFixture } from "./workspace-fixture.mjs";
+import { createLiveOrdersFixture } from "./live-orders-fixture.mjs";
 
 const publicOrigin = "http://127.0.0.1:3101";
 const sessionName = "__Host-tradeo_session";
@@ -20,6 +21,7 @@ let reportMode = "ready";
 let marketMode = "ready";
 let alerts = createAlertsFixture();
 let workspaceFixture;
+let liveOrders = createLiveOrdersFixture();
 const returningNumber = "+919876543218";
 const ownerNumber = "+919876543227";
 const registrationNumber = "+919876543219";
@@ -130,6 +132,7 @@ createServer(async (request, response) => {
     marketMode = "ready";
     alerts = createAlertsFixture();
     workspaceFixture = undefined;
+    liveOrders = createLiveOrdersFixture();
     return response.writeHead(204).end();
   }
   if (request.method === "POST" && request.url === "/__fixture/tester/revoke") {
@@ -170,6 +173,17 @@ createServer(async (request, response) => {
   }
 
   const url = new URL(request.url, publicOrigin);
+  if (request.method === "POST" && /^\/__fixture\/live\/(ready|response-lost|exit-failed)$/.test(url.pathname)) {
+    liveOrders.setMode(url.pathname.split("/").at(-1));
+    return response.writeHead(204).end();
+  }
+  if (request.method === "POST" && url.pathname === "/__fixture/live/advance-revision") {
+    liveOrders.advanceRevision();
+    return response.writeHead(204).end();
+  }
+  if (request.method === "GET" && url.pathname === "/__fixture/live/starts") {
+    return json(response, 200, liveOrders.startCounts());
+  }
   if (request.method === "POST" && /^\/__fixture\/report\/(ready|empty|unavailable|mismatch|large)$/.test(url.pathname)) {
     reportMode = url.pathname.split("/").at(-1);
     return response.writeHead(204).end();
@@ -186,6 +200,33 @@ createServer(async (request, response) => {
   const signedIn = Boolean(session);
   const csrfToken = cookies[csrfName];
   const clientIp = request.headers["x-forwarded-for"];
+
+  if (url.pathname.startsWith("/api/v1/live/")) {
+    if (!signedIn) return error(response, 401, "UNAUTHENTICATED");
+    if (session.phone === testerNumber) return error(response, 403, "TESTER_ACCESS_DENIED");
+    if (session.phone !== ownerNumber) return error(response, 403, "LIVE_ORDERS_ACCESS_DENIED");
+    const writing = request.method !== "GET";
+    const allowedCookies = writing ? [sessionName, csrfName] : [sessionName];
+    if (Object.keys(cookies).some((name) => !allowedCookies.includes(name)) || request.headers.authorization ||
+        request.headers["x-tradeo-ingress-token"] || (writing && clientIp !== fixtureAddresses.get("primary"))) {
+      return error(response, 400, "UNEXPECTED_HEADERS");
+    }
+    if (writing && (request.headers.origin !== publicOrigin || csrfToken !== `ses.${sessionId}` ||
+        request.headers["x-csrf-token"] !== csrfToken)) return error(response, 403, "CSRF_FAILED");
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    let body;
+    try {
+      if (chunks.length) body = JSON.parse(Buffer.concat(chunks).toString());
+    } catch {
+      return error(response, 400, "INVALID_REQUEST");
+    }
+    const result = liveOrders.handle({
+      path: url.pathname, method: request.method, body, key: request.headers["idempotency-key"],
+      steppedUp: Date.parse(session.stepUpUntil) > Date.now(),
+    });
+    return json(response, ...result, { "Cache-Control": "no-store" });
+  }
 
   const marketRead = request.method === "GET" && url.pathname.startsWith("/api/v1/market/");
   const workspaceRead = request.method === "GET" && (workspaceReads.has(url.pathname) || url.pathname.startsWith("/api/v1/backtests/preview/runs/") ||

@@ -414,6 +414,13 @@ class KiteOrderBroker:
         data: dict[str, str] | None = None,
         token: str | None = None,
     ) -> httpx.Response:
+        if token is None and self._expected_user_id is not None:
+            # Cancels, lookups and position reads must use the token that was checked
+            # as the expected Kite user too, not whatever is on disk now.
+            current = self._read_token()
+            if self._account_wrong or current != self._verified_token:
+                raise _NotSent("the Kite account is not verified")
+            token = current
         headers = self._headers(token)
         if method == "GET":
             await self._pace(path)

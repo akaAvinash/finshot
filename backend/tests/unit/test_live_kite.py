@@ -375,6 +375,20 @@ async def test_a_token_swapped_after_the_check_is_not_used_for_orders(tmp_path: 
     assert (await broker.place(order())).broker_order_id in fake.orders
 
 
+async def test_lookups_and_cancels_also_need_the_checked_token(tmp_path: Path) -> None:
+    broker, fake = await _verified_broker(tmp_path, "AB1234")
+    await broker.verify_account()
+    placed = await broker.place(order())
+    assert await broker.order_state(placed.broker_order_id) is not None
+    (tmp_path / "token").write_text("another-accounts-token")
+    before = len(fake.requests)
+    with pytest.raises(BrokerUnknown):
+        await broker.order_state(placed.broker_order_id)
+    with pytest.raises(BrokerRejected):
+        await broker.cancel(placed.broker_order_id)
+    assert len(fake.requests) == before  # nothing reached Kite with the unchecked token
+
+
 async def test_a_stale_account_check_blocks_orders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

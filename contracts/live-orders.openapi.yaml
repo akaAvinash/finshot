@@ -1,13 +1,33 @@
 openapi: 3.1.0
 info:
   title: FinShot order submission proposal
-  version: 0.1.0-draft
+  version: 0.2.0-draft
   description: |
     Proposed owner-only Zerodha order submission and acknowledgement lookup.
-    The first slice is a regular, day-valid NSE cash equity delivery limit
-    order. Live submission is off by default. Timing tests use a mock order
-    adapter and a separate read-only Kite probe.
+    The first slice is a regular NSE cash equity limit order, delivery (CNC)
+    or intraday (MIS), valid for the day (DAY) or immediate-or-cancel (IOC).
+    Market orders, F&O and other exchanges are out of scope. Live submission
+    is off by default. Timing tests use a mock order adapter and a separate
+    read-only Kite probe until the owner approves a live pilot.
     Responses are private and use Cache-Control no-store.
+
+    0.2.0-draft adds: product and validity on the order, the exchange order
+    status and fill on a submission, cancel, an explicit arming step, a live
+    kill switch, server-side latency probes (buy, optional hold, sell) with
+    per-hop timings, a Server-Timing header on submission, and the error
+    codes for these gates.
+
+    Every order route checks these gates in this order and calls Kite only
+    if all pass: the live orders feature is enabled, the caller is the
+    approved owner, the live kill switch is released, the owner armed live
+    orders for this instrument and the arming has not expired or been used
+    up, the order is inside the configured trading window, and the order
+    fits the configured live limits (quantity, value, orders per day).
+    Pilot defaults are 1 share, 50000 paise (Rs 500) order value, 4 live
+    orders per day, and a 09:20 to 15:00 IST window. Limits are server
+    configuration, never request fields. Cancel, lookup and probe lookup
+    skip the arming, window and limit gates and stay available while the
+    kill switch is engaged.
 security:
   - sessionCookie: []
 paths:
@@ -88,6 +108,8 @@ paths:
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
+            Server-Timing:
+              $ref: '#/components/headers/ServerTiming'
           content:
             application/json:
               schema:
@@ -100,6 +122,8 @@ paths:
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
+            Server-Timing:
+              $ref: '#/components/headers/ServerTiming'
           content:
             application/json:
               schema:
@@ -151,7 +175,8 @@ paths:
         live kill switch or configuration disables new submissions.
         This lookup never submits an order.
         It reports broker submission state, such as acknowledgement or
-        rejection. Exchange order lifecycle and fills are a later contract.
+        rejection, and for an acknowledged order the latest exchange status
+        and fill known from Kite order updates or the order book.
       security:
         - sessionCookie: []
       parameters:
@@ -180,6 +205,318 @@ paths:
           $ref: '#/components/responses/OrderError'
         '503':
           $ref: '#/components/responses/OrderError'
+  /api/v1/live/orders/{clientOrderId}/cancel:
+    post:
+      operationId: cancelLiveOrder
+      summary: Ask Kite to cancel an open order
+      security:
+        - sessionCookie: []
+          csrfHeader: []
+      description: |
+        Owner only, with a recent authenticator step-up and the exact FinShot
+        Origin. Allowed while the kill switch is engaged or live orders are
+        disarmed. Only an acknowledged order whose exchange status is open can
+        be cancelled. The server sends one cancel request to Kite for the
+        stored broker order ID and records the request before network I/O.
+        Repeating the call while a cancel is in flight returns the same
+        result without a second broker request. A timeout leaves the cancel
+        outcome unknown until an order update or the order book settles it.
+        A filled or already closed order returns 409 ORDER_NOT_OPEN.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: clientOrderId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '202':
+          description: Cancel sent or already in flight. Exchange status updates when Kite confirms.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Submission'
+        '400':
+          $ref: '#/components/responses/OrderError'
+        '401':
+          $ref: '#/components/responses/OrderError'
+        '403':
+          $ref: '#/components/responses/OrderError'
+        '404':
+          $ref: '#/components/responses/OrderError'
+        '409':
+          $ref: '#/components/responses/OrderError'
+        '429':
+          $ref: '#/components/responses/OrderError'
+        '503':
+          $ref: '#/components/responses/OrderError'
+  /api/v1/live/arming:
+    get:
+      operationId: getLiveArming
+      summary: Read whether live orders are armed
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Current arming state.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Arming'
+        '401':
+          $ref: '#/components/responses/OrderError'
+        '403':
+          $ref: '#/components/responses/OrderError'
+        '503':
+          $ref: '#/components/responses/OrderError'
+    put:
+      operationId: armLiveOrders
+      summary: Arm live orders for one instrument for a short window
+      security:
+        - sessionCookie: []
+          csrfHeader: []
+      description: |
+        Owner only, with a recent authenticator step-up and the exact FinShot
+        Origin. Refused while the kill switch is engaged. Replaces any current
+        arming. The server loads the instrument's tick size, the live limits
+        and a fresh quote into memory so the order path makes no lookups.
+        Arming ends at `expiresAt`, when `ordersRemaining` reaches zero, on
+        disarm, when the kill switch is engaged, or on any probe failure.
+        Each live order placed (not cancels) uses one of `maxOrders`; a probe
+        uses two.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ArmRequest'
+      responses:
+        '200':
+          description: Armed.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Arming'
+        '400':
+          $ref: '#/components/responses/OrderError'
+        '401':
+          $ref: '#/components/responses/OrderError'
+        '403':
+          $ref: '#/components/responses/OrderError'
+        '404':
+          $ref: '#/components/responses/OrderError'
+        '409':
+          $ref: '#/components/responses/OrderError'
+        '503':
+          $ref: '#/components/responses/OrderError'
+    delete:
+      operationId: disarmLiveOrders
+      summary: Disarm live orders now
+      description: |
+        Owner only. No step-up is needed, so disarming is never slowed down.
+        Idempotent: disarming when not armed returns the same unarmed state.
+      security:
+        - sessionCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Disarmed.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Arming'
+        '401':
+          $ref: '#/components/responses/OrderError'
+        '403':
+          $ref: '#/components/responses/OrderError'
+  /api/v1/live/kill-switch:
+    get:
+      operationId: getLiveKillSwitch
+      summary: Read the live kill switch
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Current kill switch state.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KillSwitch'
+        '401':
+          $ref: '#/components/responses/OrderError'
+        '403':
+          $ref: '#/components/responses/OrderError'
+    put:
+      operationId: setLiveKillSwitch
+      summary: Engage or release the live kill switch
+      description: |
+        Separate from the paper Trade Controls in openapi.yaml, which stay
+        paper only. Engaging needs only an owner session and CSRF, takes
+        effect before the response, disarms live orders, and stops any
+        running probe from sending further orders (a probe waiting to exit
+        sends its sell, since exits reduce risk). Releasing needs a recent
+        authenticator step-up and does not re-arm. The server engages the
+        switch itself when a probe fails to exit, and records who or what
+        changed it. Concurrent updates use `revision`; a stale revision
+        returns 409 REVISION_CONFLICT.
+      security:
+        - sessionCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [engaged, revision]
+              properties:
+                engaged: { type: boolean }
+                revision: { type: integer, minimum: 0 }
+      responses:
+        '200':
+          description: New kill switch state.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KillSwitch'
+        '400':
+          $ref: '#/components/responses/OrderError'
+        '401':
+          $ref: '#/components/responses/OrderError'
+        '403':
+          $ref: '#/components/responses/OrderError'
+        '409':
+          $ref: '#/components/responses/OrderError'
+  /api/v1/live/latency-probes:
+    post:
+      operationId: startLatencyProbe
+      summary: Buy, optionally hold, then sell one position and time every hop
+      security:
+        - sessionCookie: []
+          csrfHeader: []
+      description: |
+        Runs on the server so browser and tunnel time never enter the order
+        timings. Passes the same gates as submitLiveOrder and needs at least
+        two remaining arming orders. The buy is a limit IOC order at the
+        best ask from a quote no older than 2 seconds, refused with
+        RISK_BLOCKED if that ask is above `maxBuyPricePaise`. Each leg is a
+        normal submission (same reservation, dispatch marker, tag and unknown
+        outcome rules) linked to the probe.
+
+        After the buy is complete, the probe waits `holdSeconds`, then sends
+        one limit IOC sell of exactly the filled quantity at the best bid at
+        that moment. The sell has no price floor, so an exit is never blocked
+        by price. A buy that does not fill (IOC cancelled) ends the probe as
+        `not_filled` with nothing to exit. If the sell is not complete within
+        5 seconds of dispatch, or its outcome is unknown, the probe ends as
+        `exit_failed`, the server engages the kill switch and alerts the
+        owner, and the position is left for manual exit. The probe never
+        retries a sell automatically. Same Idempotency-Key and body return
+        the existing probe.
+
+        Timings use a monotonic clock in microseconds. Kite and exchange
+        timestamps are reported as Kite sends them.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LatencyProbeRequest'
+      responses:
+        '200':
+          description: Existing probe for the same key and body.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LatencyProbe'
+        '202':
+          description: Probe started. Poll it by probeId.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LatencyProbe'
+        '400':
+          $ref: '#/components/responses/OrderError'
+        '401':
+          $ref: '#/components/responses/OrderError'
+        '403':
+          $ref: '#/components/responses/OrderError'
+        '404':
+          $ref: '#/components/responses/OrderError'
+        '409':
+          $ref: '#/components/responses/OrderError'
+        '429':
+          $ref: '#/components/responses/OrderError'
+        '503':
+          $ref: '#/components/responses/OrderError'
+  /api/v1/live/latency-probes/{probeId}:
+    get:
+      operationId: getLatencyProbe
+      summary: Read a latency probe and its timings
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: probeId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Current probe state and timings so far.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LatencyProbe'
+        '401':
+          $ref: '#/components/responses/OrderError'
+        '403':
+          $ref: '#/components/responses/OrderError'
+        '404':
+          $ref: '#/components/responses/OrderError'
 components:
   headers:
     NoStore:
@@ -188,6 +525,16 @@ components:
       schema:
         type: string
         const: no-store
+    ServerTiming:
+      description: |
+        Server-side durations for this request so the app can subtract them
+        from its own click-to-response time to see tunnel and network cost.
+        Metrics `app` (request received to broker dispatch) and `broker`
+        (dispatch to Kite reply), each with `dur` in milliseconds to three
+        decimals, for example `app;dur=1.204, broker;dur=38.913`. Sent only
+        on responses where a broker request was made.
+      schema:
+        type: string
   securitySchemes:
     sessionCookie:
       type: apiKey
@@ -225,10 +572,19 @@ components:
         quantity:
           type: integer
           minimum: 1
+          description: Shares. The server also enforces the configured live quantity limit.
         limitPricePaise:
           type: integer
           minimum: 1
           description: Limit price in paise. The server verifies the exchange tick size.
+        product:
+          enum: [CNC, MIS]
+          default: CNC
+          description: CNC is delivery. MIS is intraday and is squared off by the broker before the close if still open.
+        validity:
+          enum: [DAY, IOC]
+          default: DAY
+          description: IOC fills what it can at once and cancels the rest, so nothing rests on the book.
     Submission:
       type: object
       additionalProperties: false
@@ -239,6 +595,26 @@ components:
         brokerOrderId: { type: string, minLength: 1 }
         rejectionCode:
           enum: [BROKER_REJECTED, RISK_BLOCKED, DISPATCH_EXPIRED, LIVE_ORDERS_UNAVAILABLE]
+        exchangeStatus:
+          description: |
+            Latest exchange order status for an acknowledged order, from Kite
+            order updates or the order book. Absent until Kite reports one.
+            `rejected` here means the order existed and the exchange or broker
+            risk system rejected it afterwards.
+          enum: [open, complete, cancelled, rejected]
+        cancelState:
+          description: Set once a cancel was requested for this order.
+          enum: [requested, confirmed, unknown]
+        filledQuantity: { type: integer, minimum: 0 }
+        averagePricePaise: { type: integer, minimum: 1 }
+        exchangeUpdatedAt:
+          type: string
+          format: date-time
+          description: The exchange or Kite timestamp of the latest status, as Kite reports it.
+        probeId:
+          type: string
+          format: uuid
+          description: Present when a latency probe placed this order.
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
       allOf:
@@ -250,6 +626,11 @@ components:
           else:
             properties:
               brokerOrderId: false
+              exchangeStatus: false
+              cancelState: false
+              filledQuantity: false
+              averagePricePaise: false
+              exchangeUpdatedAt: false
         - if:
             properties:
               state: { const: rejected }
@@ -258,6 +639,130 @@ components:
           else:
             properties:
               rejectionCode: false
+    ArmRequest:
+      type: object
+      additionalProperties: false
+      required: [instrumentId, durationSeconds, maxOrders]
+      properties:
+        instrumentId:
+          $ref: './openapi.yaml#/components/schemas/InstrumentId'
+        durationSeconds:
+          type: integer
+          minimum: 60
+          maximum: 900
+        maxOrders:
+          type: integer
+          minimum: 1
+          maximum: 4
+          description: Live orders allowed in this arming, also capped by the daily limit.
+    Arming:
+      type: object
+      additionalProperties: false
+      required: [armed]
+      properties:
+        armed: { type: boolean }
+        instrumentId:
+          $ref: './openapi.yaml#/components/schemas/InstrumentId'
+        expiresAt: { type: string, format: date-time }
+        ordersRemaining: { type: integer, minimum: 0 }
+        armedAt: { type: string, format: date-time }
+      if:
+        properties:
+          armed: { const: true }
+      then:
+        required: [instrumentId, expiresAt, ordersRemaining, armedAt]
+      else:
+        properties:
+          instrumentId: false
+          expiresAt: false
+          ordersRemaining: false
+          armedAt: false
+    KillSwitch:
+      type: object
+      additionalProperties: false
+      required: [engaged, revision, updatedAt, updatedBy]
+      properties:
+        engaged: { type: boolean }
+        revision: { type: integer, minimum: 0 }
+        updatedAt: { type: string, format: date-time }
+        updatedBy:
+          enum: [owner, system]
+          description: system means the server engaged it, for example after a failed probe exit.
+        reason:
+          type: string
+          description: Short reason when the server engaged it, such as PROBE_EXIT_FAILED.
+    LatencyProbeRequest:
+      type: object
+      additionalProperties: false
+      required: [instrumentId, quantity, product, maxBuyPricePaise, holdSeconds]
+      properties:
+        instrumentId:
+          $ref: './openapi.yaml#/components/schemas/InstrumentId'
+        quantity:
+          type: integer
+          minimum: 1
+        product:
+          enum: [MIS]
+          description: Probes are intraday only.
+        maxBuyPricePaise:
+          type: integer
+          minimum: 1
+          description: The buy is refused if the best ask is above this.
+        holdSeconds:
+          type: integer
+          minimum: 0
+          maximum: 900
+          description: Wait between the buy completing and the sell being sent.
+    LatencyProbe:
+      type: object
+      additionalProperties: false
+      required: [probeId, state, instrumentId, quantity, holdSeconds, createdAt, updatedAt, timings]
+      properties:
+        probeId: { type: string, format: uuid }
+        state:
+          enum: [buying, holding, selling, completed, not_filled, exit_failed, refused]
+        instrumentId:
+          $ref: './openapi.yaml#/components/schemas/InstrumentId'
+        quantity: { type: integer, minimum: 1 }
+        holdSeconds: { type: integer, minimum: 0 }
+        buyClientOrderId: { type: string, format: uuid }
+        sellClientOrderId: { type: string, format: uuid }
+        failureCode:
+          description: Set for not_filled, exit_failed and refused.
+          enum: [BUY_NOT_FILLED, SELL_NOT_FILLED, SELL_OUTCOME_UNKNOWN, BUY_OUTCOME_UNKNOWN, RISK_BLOCKED, KILL_SWITCH_ENGAGED, QUOTE_STALE]
+        realizedPnlPaise:
+          type: integer
+          description: Sell value minus buy value, before charges. Present once completed.
+        timings:
+          $ref: '#/components/schemas/ProbeTimings'
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    ProbeTimings:
+      type: object
+      additionalProperties: false
+      description: |
+        Monotonic durations in microseconds, each present once both of its
+        marks exist. T0 probe received, T1 checks passed and reservation
+        committed, T2 buy request sent, T3 buy reply received, T4 buy open,
+        T5 buy complete, T6 sell request sent, T7 sell reply received,
+        T8 sell complete. Hold time is excluded from sellTotalUs.
+      properties:
+        appUs: { type: integer, minimum: 0, description: T2 minus T0. }
+        reservationUs: { type: integer, minimum: 0, description: T1 minus T0. }
+        buyAckUs: { type: integer, minimum: 0, description: T3 minus T2. }
+        buyOpenUs: { type: integer, minimum: 0, description: T4 minus T3. }
+        buyFillUs: { type: integer, minimum: 0, description: T5 minus T3. }
+        buyTotalUs: { type: integer, minimum: 0, description: T5 minus T0. }
+        sellAckUs: { type: integer, minimum: 0, description: T7 minus T6. }
+        sellFillUs: { type: integer, minimum: 0, description: T8 minus T7. }
+        sellTotalUs: { type: integer, minimum: 0, description: T8 minus T6. }
+        connectionReused:
+          type: boolean
+          description: Whether the buy request reused an open connection to Kite.
+        kiteBuyOrderTimestamp: { type: string, format: date-time }
+        kiteBuyExchangeTimestamp: { type: string, format: date-time }
+        kiteSellOrderTimestamp: { type: string, format: date-time }
+        kiteSellExchangeTimestamp: { type: string, format: date-time }
     Error:
       type: object
       additionalProperties: false
@@ -277,6 +782,12 @@ components:
             - RISK_BLOCKED
             - RATE_LIMITED
             - LIVE_ORDERS_UNAVAILABLE
+            - LIVE_ORDERS_NOT_ARMED
+            - LIVE_LIMIT_EXCEEDED
+            - LIVE_KILL_SWITCH_ENGAGED
+            - OUTSIDE_TRADING_WINDOW
+            - ORDER_NOT_OPEN
+            - REVISION_CONFLICT
         message: { type: string }
         requestId: { type: string }
 x-verification:
@@ -303,3 +814,20 @@ x-verification:
     This measures real broker read latency. Kite Connect has no sandbox, so
     skip live order calls in timing QA. Broker order acknowledgement and
     exchange fill latency require a separately approved live pilot.
+  gates-and-probes-mock: |
+    Against the stubbed adapter: each gate refuses before any broker call
+    with its code (403 LIVE_ORDERS_NOT_ARMED, 403 LIVE_KILL_SWITCH_ENGAGED,
+    403 LIVE_LIMIT_EXCEEDED, 403 OUTSIDE_TRADING_WINDOW); arming
+    expires and counts down; engaging the kill switch disarms and stops a
+    probe from sending its buy but not its sell; cancel works while the
+    switch is engaged; a probe runs buy, hold, sell and reports every
+    timing; a buy IOC that does not fill ends not_filled; a sell that does
+    not complete in 5 seconds ends exit_failed and engages the switch;
+    Server-Timing is present on submission responses that called the broker.
+    Report p50 and p95 of appUs over at least 1,000 mock probes.
+  live-pilot: |
+    Two separately approved steps, each needing the owner's written approval
+    of the exact instrument, quantity, price limits, date and time window:
+    (1) one DAY limit buy far below the market, then cancel, to time
+    acknowledgement and cancel with no fill; (2) one latency probe of one
+    share, MIS, with the approved hold. Engage the kill switch afterwards.

@@ -36,6 +36,7 @@ def _split_csv(value: object) -> object:
 
 # Hard ceilings for the first real-order phase. Raising them is a code change
 # that needs its own review, not an environment variable.
+ALLOW_ANY_NSE = "NSE:*"  # LIVE_ALLOWED_INSTRUMENTS entry that allows any NSE instrument
 KITE_MAX_QUANTITY = 5
 KITE_MAX_ORDER_VALUE_PAISE = 200_000
 KITE_MAX_ORDERS_PER_DAY = 10

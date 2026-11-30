@@ -18,7 +18,7 @@ from app.market.owner import (
     quote_from_row,
     search_catalog,
 )
-from app.market.stream.kite import _CANONICAL_IDS, KiteTickSource
+from app.market.stream.kite import _CANONICAL_IDS, KiteTickSource, RawTick
 from app.market.stream.source import SourceUnavailableError
 
 HEADER = (
@@ -321,3 +321,27 @@ async def test_history_of_a_catalog_instrument_uses_its_own_token(tmp_path: Path
     assert index_candles[0].volume is None
     assert any(r.url.path.startswith("/instruments/historical/259849/") for r in seen)
     assert "NSE:NIFTYIT" not in {"NSE:NIFTY50", "NSE:BANKNIFTY", "NSE:FINNIFTY", "NSE:INDIAVIX"}
+
+
+async def test_live_ticks_of_catalog_only_instruments_are_not_dropped(tmp_path: Path) -> None:
+    source = make_source(tmp_path, [], {"data": {}})
+    await source.has_instrument("NSE:RELIANCE")  # loads the daily catalog
+    assert source._tokens["NSE:BAJAJ-AUTO"] == 5633  # what the ticker subscribes to
+
+    def raw(token: int) -> RawTick:
+        return RawTick(
+            token=token,
+            price=100.0,
+            open=99.0,
+            high=101.0,
+            low=98.0,
+            previous_close=99.5,
+            volume=None,
+            exchange_time=NOW,
+        )
+
+    equity = source._to_tick(raw(5633))
+    index = source._to_tick(raw(259849))
+    assert equity is not None and equity.instrument_id == "NSE:BAJAJ-AUTO"
+    assert index is not None and index.instrument_id == "NSE:NIFTYIT"
+    assert source._to_tick(raw(1)) is None  # a token outside the catalog

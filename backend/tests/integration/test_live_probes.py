@@ -752,8 +752,10 @@ def test_an_outcome_write_failure_after_the_buy_still_supervises_the_exit(
     assert broker.place_calls == 2  # one buy and one sell, never a second buy
 
 
-def test_an_entry_reserved_before_recovery_began_is_not_sent(
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+def test_an_order_reserved_before_recovery_began_is_not_sent(
     live: Callable[..., LiveSetup],  # noqa: F811
+    side: str,
 ) -> None:
     _, broker, client = setup(live)
     orders, _, _ = hooked(client)
@@ -769,7 +771,7 @@ def test_an_entry_reserved_before_recovery_began_is_not_sent(
 
     async def attempt() -> str:
         try:
-            await orders.submit(owner, uuid.uuid4(), _limit())
+            await orders.submit(owner, uuid.uuid4(), _limit().model_copy(update={"side": side}))
         except ApiError as exc:
             return f"{exc.status_code} {exc.code}"
         return "accepted"

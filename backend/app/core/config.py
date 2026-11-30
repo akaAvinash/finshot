@@ -265,6 +265,25 @@ class Settings(BaseSettings):
     notify_email_per_user_per_hour: int = Field(default=5, ge=1, le=100)
 
     # --- Data retention (contract 0.13.0) -------------------------------------
+    # --- Live orders (contracts/live-orders.openapi.yaml 0.2.0-draft) --------
+    # Off by default: the order routes answer 503 LIVE_ORDERS_UNAVAILABLE.
+    # `simulated` is a fake broker that never leaves the process (refused in
+    # production); `kite` is not implemented yet and is refused. Only the
+    # account whose user id is LIVE_ORDERS_OWNER_USER_ID may use the routes.
+    # The limits are server configuration, never request fields.
+    live_orders_enabled: bool = False
+    live_broker: Literal["simulated", "kite"] = "simulated"
+    live_orders_owner_user_id: uuid.UUID | None = None
+    live_max_quantity: int = Field(default=1, ge=1, le=1000)
+    live_max_order_value_paise: int = Field(default=50_000, ge=100, le=100_000_000)
+    live_max_orders_per_day: int = Field(default=4, ge=1, le=100)
+    live_allowed_instruments: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    live_tick_size_paise: int = Field(default=5, ge=1, le=100)
+    # Trading window in IST, HH:MM. New orders outside it are refused.
+    live_window_start: str = Field(default="09:20", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    live_window_end: str = Field(default="15:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    live_quote_max_age_seconds: float = Field(default=2.0, gt=0, le=60)
+
     # Bounds and default for the user's retention period, in days. The purge
     # worker runs every `retention_purge_interval_seconds` (the contract
     # promises at least once every 24 hours).
@@ -275,6 +294,7 @@ class Settings(BaseSettings):
     retention_purge_interval_seconds: float = Field(default=3600.0, ge=60, le=86_400)
 
     @field_validator(
+        "live_orders_owner_user_id",
         "market_stream_owner_user_id",
         "kite_api_key",
         "kite_api_secret",
@@ -293,7 +313,9 @@ class Settings(BaseSettings):
     def _parse_allowlist(cls, value: object) -> object:
         return _split_csv(value)
 
-    @field_validator("allowed_hosts", "cors_allowed_origins", mode="before")
+    @field_validator(
+        "allowed_hosts", "cors_allowed_origins", "live_allowed_instruments", mode="before"
+    )
     @classmethod
     def _parse_csv(cls, value: object) -> object:
         return _split_csv(value)
@@ -395,6 +417,22 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "NOTIFY_EMAIL_PROVIDER=smtp requires SMTP_STARTTLS=true or SMTP_SSL=true"
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _enforce_live_order_rules(self) -> Self:
+        if not self.live_orders_enabled:
+            return self
+        if self.live_orders_owner_user_id is None:
+            raise ValueError("LIVE_ORDERS_ENABLED=true needs LIVE_ORDERS_OWNER_USER_ID")
+        if self.live_broker == "kite":
+            raise ValueError("LIVE_BROKER=kite is not implemented yet")
+        if self.live_broker == "simulated" and self.app_env == Environment.PRODUCTION:
+            raise ValueError("the simulated live broker is not allowed in production")
+        if not self.live_allowed_instruments:
+            raise ValueError("LIVE_ORDERS_ENABLED=true needs LIVE_ALLOWED_INSTRUMENTS")
+        if self.live_window_start >= self.live_window_end:
+            raise ValueError("LIVE_WINDOW_START must be before LIVE_WINDOW_END")
         return self
 
     @model_validator(mode="after")

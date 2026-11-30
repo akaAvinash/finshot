@@ -186,8 +186,17 @@ def schema_actions(client: TestClient, name: str) -> list[str]:
 
 
 def test_no_order_routes_exist(client: TestClient) -> None:
-    """Live order placement is out of scope for this foundation."""
-    paths = client.get("/openapi.json").json()["paths"]
+    """Order routes exist only under /api/v1/live (owner-only, off by default)."""
+    all_paths = client.get("/openapi.json").json()["paths"]
+    live = {p for p in all_paths if p.startswith("/api/v1/live/")}
+    assert live == {
+        "/api/v1/live/orders",
+        "/api/v1/live/orders/{clientOrderId}",
+        "/api/v1/live/orders/{clientOrderId}/cancel",
+        "/api/v1/live/arming",
+        "/api/v1/live/kill-switch",
+    }
+    paths = {p: ops for p, ops in all_paths.items() if p not in live}
     assert not [p for p in paths if "order" in p.lower()]
     assert set(paths) == {
         "/health/live",

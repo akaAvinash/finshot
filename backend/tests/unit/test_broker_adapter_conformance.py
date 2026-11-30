@@ -117,3 +117,8 @@ async def test_unknown_provider_is_rejected(subject: tuple[BrokerAdapter, str]) 
 async def test_revoke_never_raises_for_a_known_account(subject: tuple[BrokerAdapter, str]) -> None:
     adapter, ref = subject
     await adapter.revoke(adapter.providers()[0].id, ref)
+
+
+async def test_check_passes_for_a_live_authorization(subject: tuple[BrokerAdapter, str]) -> None:
+    adapter, ref = subject
+    await adapter.check(adapter.providers()[0].id, ref)

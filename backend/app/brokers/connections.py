@@ -129,6 +129,10 @@ def status_of(row: BrokerConnection, now: datetime) -> tuple[str, str | None]:
     return "connected", None
 
 
+# How long a live connection's authorization is trusted between checks.
+CHECK_INTERVAL = timedelta(seconds=60)
+
+
 class BrokerConnectionService:
     def __init__(
         self,
@@ -147,6 +151,8 @@ class BrokerConnectionService:
         self._callback_path = callback_path
         # Test seam: after the provider exchange, before the state is claimed.
         self._after_exchange: Callable[[], None] | None = None
+        # When each live connection's authorization was last checked.
+        self._checked: dict[uuid.UUID, datetime] = {}
 
     def _live(self) -> bool:
         return self._adapter is not None and any(
@@ -166,8 +172,86 @@ class BrokerConnectionService:
 
     async def snapshot(self, user_id: uuid.UUID) -> SnapshotOut:
         adapter = self._require_adapter()
+        await self._verify_live(adapter, user_id)
         async with self._factory() as db:
             return await self._snapshot(db, adapter, user_id, self._clock())
+
+    async def _verify_live(self, adapter: BrokerAdapter, user_id: uuid.UUID) -> None:
+        """Live providers can end an authorization early (the broker user logs
+        out, or signs in again elsewhere). Ask the provider about each
+        connected live connection, at most once per CHECK_INTERVAL, and turn
+        one it rejects into an expired connection, as a failed sync does. A
+        provider that is merely slow or down changes nothing."""
+        if not self._live():
+            return
+        now = self._clock()
+        async with self._factory() as db, db.begin():
+            rows = (
+                await db.scalars(
+                    select(BrokerConnection).where(
+                        BrokerConnection.user_id == user_id,
+                        _visible(True),
+                        BrokerConnection.status_reason.is_(None),
+                    )
+                )
+            ).all()
+            due = [
+                (row.id, row.provider, row.account_ref, row.connected_at)
+                for row in rows
+                if status_of(row, now)[0] == "connected"
+                and now - self._checked.get(row.id, datetime.min.replace(tzinfo=now.tzinfo))
+                >= CHECK_INTERVAL
+            ]
+        for connection_id, provider, account_ref, connected_at in due:
+            self._checked[connection_id] = now
+            try:
+                async with asyncio.timeout(self._timeout):
+                    await adapter.check(provider, account_ref)
+            except BrokerAuthInvalidError:
+                await self._mark_invalidated(
+                    user_id, connection_id, provider, account_ref, connected_at
+                )
+            except (
+                BrokerUnavailableError,
+                BrokerRateLimitedError,
+                BrokerMalformedResponseError,
+                BrokerCapabilityUnsupportedError,
+                TimeoutError,
+            ) as exc:
+                logger.warning("broker_check_failed", provider=provider, error=type(exc).__name__)
+
+    async def _mark_invalidated(
+        self,
+        user_id: uuid.UUID,
+        connection_id: uuid.UUID,
+        provider: str,
+        account_ref: str,
+        connected_at: datetime,
+    ) -> None:
+        async with self._factory() as db, db.begin():
+            await _lock(db, user_id, provider)
+            now = self._clock()
+            row = await _owned(db, user_id, connection_id, self._live())
+            if (
+                row is None
+                or row.connected_at != connected_at
+                or row.account_ref != account_ref
+                or status_of(row, now)[0] != "connected"
+            ):
+                return  # reconnected or removed meanwhile
+            row.status_reason = "AUTH_INVALIDATED"
+            _record(db, user_id, row.id, provider, "expire", now, self._environment(provider))
+            await alerts.record(
+                db,
+                user_id=user_id,
+                kind="BROKER_CONNECTION_EXPIRED",
+                dedupe_key=f"broker-invalidated:{row.id}:{now.isoformat()}",
+                message=f"The {provider} sign-in was ended by the broker. "
+                "Reconnect it to sync again.",
+                at=now,
+                link=("broker-connection", str(row.id)),
+            )
+        logger.info("broker_authorization_ended", provider=provider)
 
     async def portfolio(self, user_id: uuid.UUID, connection_id: uuid.UUID) -> PortfolioOut:
         self._require_adapter()

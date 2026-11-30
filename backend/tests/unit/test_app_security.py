@@ -275,6 +275,8 @@ def test_broker_adapter_protocol_is_read_only() -> None:
             "revoke",
             # Stores an accepted login credential on the server; no broker call.
             "publish",
+            # A cheap read that proves a stored authorization still works.
+            "check",
             "authorize",
             "fetch_account",
         }, cls

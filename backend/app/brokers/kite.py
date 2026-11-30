@@ -309,6 +309,13 @@ class KiteBrokerAdapter:
     async def revoke(self, provider: str, account_ref: str) -> None:
         return None
 
+    async def check(self, provider: str, account_ref: str) -> None:
+        if provider != "zerodha":
+            raise BrokerCapabilityUnsupportedError("unknown provider")
+        profile = _mapping(await self._request("GET", "/user/profile", token=self._token()))
+        if str(profile.get("user_id")) != account_ref:
+            raise BrokerAuthInvalidError("account mismatch")
+
     async def authorize(self, provider: BrokerId, now: datetime) -> AccountGrant:
         raise BrokerCapabilityUnsupportedError("the one-step demo flow does not exist here")
 

@@ -147,6 +147,11 @@ class BrokerAdapter(Protocol):
         """Store the grant's credential after the service accepted it."""
         ...
 
+    async def check(self, provider: str, account_ref: str) -> None:
+        """A cheap read that proves the stored authorization still works.
+        Raises BrokerAuthInvalidError when the provider ended it early."""
+        ...
+
     async def authorize(self, provider: BrokerId, now: datetime) -> AccountGrant: ...
 
     async def fetch_account(self, provider: BrokerId, masked_account_id: str) -> AccountData: ...
@@ -210,6 +215,9 @@ class DemoBrokerAdapter:
         return None
 
     async def publish(self, provider: str, grant: AccountGrant) -> None:
+        return None
+
+    async def check(self, provider: str, account_ref: str) -> None:
         return None
 
     async def authorize(self, provider: BrokerId, now: datetime) -> AccountGrant:

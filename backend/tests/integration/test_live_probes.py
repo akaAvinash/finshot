@@ -757,3 +757,24 @@ def test_a_buy_priced_from_a_stale_quote_is_not_sent(
     refused = start(browser)
     assert (refused.status_code, code(refused)) == (403, "RISK_BLOCKED")
     assert broker.place_calls == 0
+
+
+def test_a_quote_that_goes_stale_during_the_reservation_is_not_sent(
+    live: Callable[..., LiveSetup],  # noqa: F811
+    clock: FakeClock,
+) -> None:
+    browser, broker, client = setup(live)
+    orders, _, _ = hooked(client)
+    waited = {"once": False}
+
+    async def slow_lock(_db: Any, _user_id: Any) -> None:
+        if not waited["once"]:
+            waited["once"] = True
+            clock.advance(5)  # the account lock took longer than the quote may live
+
+    orders._lock_account = slow_lock
+    refused = start(browser)
+    assert (refused.status_code, code(refused)) == (403, "RISK_BLOCKED")
+    assert broker.place_calls == 0
+    rows = db_rows(DB_URL or "", "SELECT state, failure_code FROM live_probes")
+    assert [(r["state"], r["failure_code"]) for r in rows] == [("refused", "RISK_BLOCKED")]

@@ -479,7 +479,10 @@ class LiveOrderService:
                 await self._check_dispatch(row, reserved)
             else:
                 await self._check_dispatch(
-                    row, reserved, min_room=probe.hold_seconds + PROBE_WINDOW_MARGIN_SECONDS
+                    row,
+                    reserved,
+                    min_room=probe.hold_seconds + PROBE_WINDOW_MARGIN_SECONDS,
+                    quote_as_of=quote.as_of if quote is not None else None,
                 )
 
         t_send = time.perf_counter_ns()
@@ -522,7 +525,11 @@ class LiveOrderService:
         )
 
     async def _check_dispatch(
-        self, row: LiveSubmission, reserved: tuple[int, datetime], min_room: float = 0
+        self,
+        row: LiveSubmission,
+        reserved: tuple[int, datetime],
+        min_room: float = 0,
+        quote_as_of: datetime | None = None,
     ) -> None:
         """Recheck authorization immediately before the broker call.
 
@@ -559,6 +566,12 @@ class LiveOrderService:
         ):
             await self._record_outcome(row.id, "rejected", None, code="KILL_SWITCH_ENGAGED")
             raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
+        if quote_as_of is not None and (self._clock() - quote_as_of).total_seconds() > (
+            self._settings.live_quote_max_age_seconds
+        ):
+            # The quote that priced this order went stale while it waited: never sent.
+            await self._record_outcome(row.id, "rejected", None, code="RISK_BLOCKED")
+            raise _error(403, "RISK_BLOCKED", "The quote is stale, so the order was not sent.")
         room = (row.dispatch_deadline - self._clock()).total_seconds()
         if room <= 0 or room < min_room:
             await self._record_outcome(row.id, "rejected", None, code="DISPATCH_EXPIRED")

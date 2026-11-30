@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, type MouseEvent } from "react";
+import { useRef, useState, type ComponentProps, type MouseEvent } from "react";
 import { RefreshCw, Search } from "lucide-react";
 import { DataState } from "@/components/data-state";
 import { PageHeading } from "@/components/page-heading";
@@ -19,9 +19,10 @@ import { MarketChartPanel } from "./market-chart-panel";
 import { MarketPreviewControls } from "./market-preview-controls";
 import { InstrumentDetails, MarketOverviewCards, MarketSession } from "./market-summary";
 import { MarketWatchlist } from "./market-watchlist";
+import { OwnerQuoteNotice, OwnerQuoteProvider, ownerQuoteRowStatus, useOwnerQuoteFeed } from "./owner-quote-feed";
 import { streamQuoteStatus, useLiveMarket } from "./use-live-market";
 import { useMarketSnapshot, useStreamDemoCatalog, type ChartRequest } from "./use-market-data";
-import { latestOwnerQuoteAt, ownerQuoteBatch, ownerQuoteStatus, useOwnerMarketQuotes } from "./use-owner-market-quotes";
+import { ownerQuoteBatch } from "./use-owner-market-quotes";
 
 const overviewIds = [...ownerMarketIndexIds, "NSE:RELIANCE"];
 const defaultRequest: ChartRequest = { instrumentId: overviewIds[0], timeframe: "15m", scenario: "ready" };
@@ -39,7 +40,6 @@ export function Markets({ mode = "preview", stream }: { mode?: MarketMode; strea
   const searchOpener = useRef<HTMLButtonElement | null>(null);
   const watchlist = useWatchlist();
   const ownerIds = owner ? [...new Set([...overviewIds, ...watchlist, request.instrumentId])].filter(isInstrumentId) : [];
-  const { result: batchResult, now, retry: retryBatch } = useOwnerMarketQuotes(owner ? ownerQuoteBatch([...overviewIds, ...watchlist]) : "");
   const notify = useNotification();
 
   function openSearch(event: MouseEvent<HTMLButtonElement>) {
@@ -83,17 +83,9 @@ export function Markets({ mode = "preview", stream }: { mode?: MarketMode; strea
   const streamSnapshot = stream ? live.snapshot : undefined;
   const quoteStatus = stream ? streamQuoteStatus(live, stream) : undefined;
   const selectedQuote = stream ? streamSnapshot?.quote : snapshotQuotes.get(activeId);
-  const batchData = batchResult.status === "ready" && live.connection !== "signed-out" && live.connection !== "forbidden"
-    ? batchResult.data : undefined;
   const quotes = stream ? new Map<string, InstrumentQuote>() : snapshotQuotes;
   const quoteStatuses = stream ? new Map<string, string>() : undefined;
 
-  if (batchData) {
-    for (const quote of batchData.quotes) {
-      quotes.set(quote.instrumentId, quote);
-      quoteStatuses?.set(quote.instrumentId, ownerQuoteStatus(quote, batchData.session, now));
-    }
-  }
   if (stream === "mock") {
     if (streamSnapshot) quotes.set(streamSnapshot.quote.instrumentId, streamSnapshot.quote);
     if (quoteStatus) quoteStatuses?.set(activeId, quoteStatus);
@@ -107,8 +99,9 @@ export function Markets({ mode = "preview", stream }: { mode?: MarketMode; strea
   const canFind = Boolean(catalogSource && instruments.length);
   const sourceLabel = stream === "kite" ? "Zerodha market data" : stream === "mock" ? "Simulated market data" :
     mode === "preview" ? "Demo data" : snapshotData?.overview.source === "demo" ? "Backend demo data" : "Market API";
+  const denied = live.connection === "signed-out" || live.connection === "forbidden" ? live.connection : undefined;
 
-  return (
+  const content = (
     <div className="space-y-4 sm:space-y-5">
       <PageHeading title="Markets" description="Explore NSE instruments, price action and your watchlist." actions={
         <>
@@ -135,16 +128,11 @@ export function Markets({ mode = "preview", stream }: { mode?: MarketMode; strea
         <DataState error title="Instrument list could not load" description="The chart can still use the market stream. Retry to search for other symbols."
           action={<Button variant="outline" onClick={retryCatalog}>Retry instrument list</Button>} />
       )}
-      {owner && batchResult.status === "loading" && <p role="status" className="text-sm text-muted-foreground">Loading market quotes…</p>}
-      {owner && batchResult.status === "error" && (
-        <DataState error title="Market quotes could not load" description={batchResult.message}
-          action={<Button variant="outline" onClick={retryBatch}>Retry market quotes</Button>} />
-      )}
+      {owner && <OwnerQuoteNotice />}
       {(stream || snapshotData) && (
         <>
           {snapshotData && !stream && <MarketSession {...snapshotData.overview} />}
-          {batchData && <MarketSession session={batchData.session} source={batchData.source} asOf={latestOwnerQuoteAt(batchData.quotes)} />}
-          {overviewItems.length > 0 && <MarketOverviewCards items={overviewItems} activeId={activeId} onSelect={selectInstrument} />}
+          {overviewItems.length > 0 && <MarketOverview items={overviewItems} activeId={activeId} onSelect={selectInstrument} />}
           <div className="grid items-start gap-4 min-[1160px]:grid-cols-[minmax(0,2.05fr)_minmax(18.5rem,1fr)] sm:gap-5">
             {instrument && (stream || selectedQuote) ? (
               <MarketChartPanel instrument={instrument} quote={selectedQuote} request={request} mode={mode}
@@ -154,7 +142,7 @@ export function Markets({ mode = "preview", stream }: { mode?: MarketMode; strea
               <DataState title="No quotes available" description={instrument ? "Select a different instrument to view its chart." : "The market snapshot has no instruments with quotes."}
                 action={<Button variant="outline" onClick={retry}>Refresh overview</Button>} />
             )}
-            <MarketWatchlist instruments={instruments} quotes={quotes} activeId={activeId} ids={watchlist}
+            <WatchlistWithQuotes instruments={instruments} quotes={quotes} activeId={activeId} ids={watchlist}
               canFind={canFind} quoteStatuses={quoteStatuses}
               onSelect={selectInstrument} onToggle={toggleWatchlist} onFind={openSearch} />
           </div>
@@ -169,4 +157,25 @@ export function Markets({ mode = "preview", stream }: { mode?: MarketMode; strea
       )}
     </div>
   );
+  return owner ? <OwnerQuoteProvider batch={ownerQuoteBatch([...overviewIds, ...watchlist])} denied={denied}>{content}</OwnerQuoteProvider> : content;
+}
+
+function MarketOverview({ items, ...props }: ComponentProps<typeof MarketOverviewCards>) {
+  const feed = useOwnerQuoteFeed();
+  const overview = feed ? items.map(({ instrument }) => ({
+    instrument, quote: feed.quotes.get(instrument.id), status: ownerQuoteRowStatus(feed, instrument.id),
+  })) : items;
+  return <MarketOverviewCards {...props} items={overview} />;
+}
+
+function WatchlistWithQuotes(props: ComponentProps<typeof MarketWatchlist>) {
+  const feed = useOwnerQuoteFeed();
+  if (!feed) return <MarketWatchlist {...props} />;
+
+  const statuses = new Map<string, string>();
+  for (const id of props.ids) {
+    const status = ownerQuoteRowStatus(feed, id);
+    if (status) statuses.set(id, status);
+  }
+  return <MarketWatchlist {...props} quotes={feed.quotes} quoteStatuses={statuses} showChangeAmount />;
 }

@@ -4,20 +4,34 @@ import type { InstrumentQuote, MarketCandle, MarketCandles, MarketTimeframe } fr
 
 export type MarketStreamMode = "kite" | "mock";
 export type FeedState = "live" | "closed" | "stale" | "unavailable";
+export type MarketConnection = "connecting" | "connected" | "reconnecting" | "disconnected" | "signed-out" | "forbidden";
+export type MarketStreamStatus = { type: "status"; state: FeedState; reason?: "brokerSessionEnded" };
 export type StreamSelection = { instrumentId: string; timeframe: MarketTimeframe };
 export type MarketStreamFrame =
   | { type: "snapshot"; asOf: string; quote: InstrumentQuote; history: MarketCandles }
   | { type: "update"; asOf: string; quote: InstrumentQuote; candle: MarketCandle }
-  | { type: "status"; state: FeedState };
+  | MarketStreamStatus;
 
-export function marketStreamUrl(origin: string, { instrumentId, timeframe }: StreamSelection) {
+export const marketStreamTimeout = 45_000;
+const retryDelays = [1500, 3500, 7000];
+export const marketStreamRetryDelay = (attempt: number): number | undefined => retryDelays[attempt];
+
+export function marketStreamCloseAction(code: number): "signed-out" | "forbidden" | "check-session" | "retry" | "disconnected" {
+  if (code === 4401) return "signed-out";
+  if (code === 4403) return "forbidden";
+  if (code === 1006) return "check-session";
+  if (code === 1012 || code === 1013) return "retry";
+  return "disconnected";
+}
+
+export function marketStreamUrl(origin: string, selection: StreamSelection | { instrumentIds: string }) {
   const url = new URL("/api/v1/market/stream", origin);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.search = new URLSearchParams({ instrumentId, timeframe }).toString();
+  url.search = new URLSearchParams(selection).toString();
   return url.href;
 }
 
-export function parseMarketFrame(raw: unknown, { instrumentId, timeframe }: StreamSelection): MarketStreamFrame | undefined {
+export function marketFrameObject(raw: unknown): Record<string, unknown> | undefined {
   if (typeof raw !== "string") return;
   let value: unknown;
   try {
@@ -25,15 +39,19 @@ export function parseMarketFrame(raw: unknown, { instrumentId, timeframe }: Stre
   } catch {
     return;
   }
-  if (!isMarketObject(value)) return;
+  if (isMarketObject(value)) return value;
+}
 
-  if (value.type === "status") {
-    const { state, sentAt } = value;
-    if (isMarketTimestamp(sentAt) && (state === "live" || state === "closed" || state === "stale" || state === "unavailable")) {
-      return { type: "status", state };
-    }
-    return;
-  }
+export function parseMarketStatus({ state, sentAt, reason }: Record<string, unknown>): MarketStreamStatus | undefined {
+  if (!isMarketTimestamp(sentAt) || (state !== "live" && state !== "closed" && state !== "stale" && state !== "unavailable")) return;
+  if (reason === undefined) return { type: "status", state };
+  if (state === "unavailable" && reason === "brokerSessionEnded") return { type: "status", state, reason };
+}
+
+export function parseMarketFrame(raw: unknown, { instrumentId, timeframe }: StreamSelection): MarketStreamFrame | undefined {
+  const value = marketFrameObject(raw);
+  if (!value) return;
+  if (value.type === "status") return parseMarketStatus(value);
 
   const { asOf, quote } = value;
   if (!isMarketTimestamp(asOf) || !isMarketQuote(quote) || quote.instrumentId !== instrumentId) return;

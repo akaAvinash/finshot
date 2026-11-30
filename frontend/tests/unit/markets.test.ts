@@ -2,7 +2,9 @@
 import { describe, expect, it } from "vitest";
 import { createTradeoClient } from "@/lib/api/client";
 import { demoInstruments, generateMarketCandles, getOverviewFixture, marketFixture } from "@/lib/api/market-fixture";
+import { marketStreamCloseAction, marketStreamRetryDelay, marketStreamUrl } from "@/lib/api/market-stream";
 import { marketTimeframes } from "@/lib/api/market-types";
+import { applyOwnerQuoteFrame, parseOwnerQuoteFrame, shouldPollOwnerQuotes } from "@/lib/api/owner-quote-stream";
 import { searchInstruments } from "@/lib/market/search";
 import { defaultWatchlist, parseWatchlist } from "@/lib/market/watchlist";
 
@@ -109,5 +111,59 @@ describe("local watchlist parsing", () => {
     for (const input of [null, "garbage", "[123]", "{}"]) {
       expect(parseWatchlist(input)).toEqual(defaultWatchlist);
     }
+  });
+});
+
+describe("owner quote stream", () => {
+  const fixture = getOverviewFixture();
+  const session = { ...fixture.session, status: "open" };
+  const [index, equity, unknown] = fixture.quotes.slice(0, 3).map(({ instrumentId }) => instrumentId);
+  const ids = new Set([index, equity, unknown]);
+  const quote = (instrumentId: string, asOf = fixture.asOf) => ({
+    ...fixture.quotes.find((item) => item.instrumentId === instrumentId)!, asOf,
+  });
+  const parse = (frame: object) => parseOwnerQuoteFrame(JSON.stringify(frame), ids);
+  const snapshot = { type: "snapshot", source: "market", session, quotes: [quote(index)], unknown: [unknown] };
+
+  it("applies every newer or equal-time quote and ignores old and unknown quotes", () => {
+    const first = applyOwnerQuoteFrame({}, parse(snapshot)!);
+    const latest = quote(index);
+    const equalTime = { ...latest, price: latest.high + 1, high: latest.high + 1 };
+    const next = applyOwnerQuoteFrame(first, parse({ type: "quotes", session, quotes: [equalTime, quote(equity), quote(unknown)] })!);
+    expect(next.data?.quotes).toEqual([equalTime, quote(equity)]);
+    const old = quote(index, new Date(Date.parse(fixture.asOf) - 1000).toISOString());
+    expect(applyOwnerQuoteFrame(next, parse({ type: "quotes", session, quotes: [old] })!)).toBe(next);
+  });
+
+  it("validates sources, subscribed ids, unique quotes and broker status", () => {
+    expect(parse({ ...snapshot, source: "demo" })).toBeUndefined();
+    expect(parse({ ...snapshot, unknown: [index] })).toBeUndefined();
+    expect(parse({ ...snapshot, unknown: ["NSE:UNREQUESTED"] })).toBeUndefined();
+    expect(parse({ type: "quotes", session, quotes: [quote(index), quote(index)] })).toBeUndefined();
+    expect(parse({ type: "status", state: "live", sentAt: fixture.asOf, reason: "brokerSessionEnded" })).toBeUndefined();
+  });
+
+  it("clears prices on upstream outage and requires a fresh snapshot to recover", () => {
+    const update = parse({ type: "quotes", session, quotes: [quote(index)] })!;
+    expect(applyOwnerQuoteFrame({}, update)).toEqual({});
+    const first = applyOwnerQuoteFrame({}, parse(snapshot)!);
+    const stale = applyOwnerQuoteFrame(first, parse({ type: "status", state: "stale", sentAt: fixture.asOf })!);
+    expect(stale).toMatchObject({ data: first.data, status: { state: "stale" } });
+    const outage = parse({ type: "status", state: "unavailable", sentAt: fixture.asOf, reason: "brokerSessionEnded" })!;
+    const ended = applyOwnerQuoteFrame(stale, outage);
+    expect(ended).toEqual({ status: outage });
+    expect(applyOwnerQuoteFrame(ended, update)).toBe(ended);
+    expect(applyOwnerQuoteFrame(ended, parse(snapshot)!)).toEqual(first);
+  });
+
+  it("selects the quote channel and bounds transport retries and fallback", () => {
+    const url = new URL(marketStreamUrl("https://finshot.example", { instrumentIds: `${index},${unknown}` }));
+    expect(url.protocol).toBe("wss:");
+    expect([...url.searchParams]).toEqual([["instrumentIds", `${index},${unknown}`]]);
+    expect([0, 1, 2, 3].map(marketStreamRetryDelay)).toEqual([1500, 3500, 7000, undefined]);
+    expect([1000, 1008, 1006, 1012, 1013, 4401, 4403].map(marketStreamCloseAction))
+      .toEqual(["disconnected", "disconnected", "check-session", "retry", "retry", "signed-out", "forbidden"]);
+    expect((["connecting", "connected", "reconnecting", "disconnected", "signed-out", "forbidden"] as const).map(shouldPollOwnerQuotes))
+      .toEqual([false, false, true, true, false, false]);
   });
 });

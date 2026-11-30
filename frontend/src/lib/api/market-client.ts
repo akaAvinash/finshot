@@ -57,7 +57,7 @@ export function parseMarketCandles(data: unknown, id: string, timeframe: MarketT
   return { instrumentId: id, timeframe, source: data.source, asOf: data.asOf, freshness: data.freshness, candles: data.candles };
 }
 
-function isMarketSession(value: unknown): value is MarketSession {
+export function isMarketSession(value: unknown): value is MarketSession {
   if (!isMarketObject(value)) return false;
   const { exchange, timezone, status, opensAt, closesAt } = value;
   return exchange === "NSE" && timezone === "Asia/Kolkata"
@@ -74,20 +74,29 @@ function isOwnerQuote(value: unknown): value is OwnerQuote {
   return isMarketObject(value) && isMarketTimestamp(value.asOf) && isMarketQuote(value);
 }
 
+export function isOwnerQuoteBatch(value: unknown, requested: ReadonlySet<string>): value is OwnerQuote[] {
+  return Array.isArray(value) && value.length <= requested.size && value.every(isOwnerQuote) &&
+    value.every(({ instrumentId }) => requested.has(instrumentId)) &&
+    new Set(value.map(({ instrumentId }) => instrumentId)).size === value.length;
+}
+
+export function parseOwnerMarketQuotes(data: unknown, requested: ReadonlySet<string>): OwnerMarketQuotes | undefined {
+  if (!isMarketObject(data) || data.source !== "market" || !isMarketSession(data.session) ||
+    !isOwnerQuoteBatch(data.quotes, requested) || !Array.isArray(data.unknown) ||
+    data.unknown.length + data.quotes.length > requested.size || !data.unknown.every(isInstrumentId)) return;
+
+  const returned = [...data.quotes.map(({ instrumentId }) => instrumentId), ...data.unknown];
+  if (returned.some((id) => !requested.has(id)) || new Set(returned).size !== returned.length) return;
+  return { source: data.source, session: data.session, quotes: data.quotes, unknown: data.unknown };
+}
+
 const ownerSearchLimit = 20;
 
 export const ownerMarketClient = {
   getQuotes(instrumentIds: string, signal: AbortSignal) {
     const requested = new Set(instrumentIds.split(","));
-    return stagingRequest<OwnerMarketQuotes>(`market/owner/quotes?${new URLSearchParams({ instrumentIds })}`, (data) => {
-      if (!isMarketObject(data) || data.source !== "market" || !isMarketSession(data.session) ||
-        !Array.isArray(data.quotes) || !data.quotes.every(isOwnerQuote) ||
-        !Array.isArray(data.unknown) || !data.unknown.every(isInstrumentId)) return;
-
-      const returned = [...data.quotes.map(({ instrumentId }) => instrumentId), ...data.unknown];
-      if (returned.some((id) => !requested.has(id)) || new Set(returned).size !== returned.length) return;
-      return { source: data.source, session: data.session, quotes: data.quotes, unknown: data.unknown };
-    }, signal);
+    return stagingRequest(`market/owner/quotes?${new URLSearchParams({ instrumentIds })}`,
+      (data) => parseOwnerMarketQuotes(data, requested), signal);
   },
   searchInstruments(query: string, signal: AbortSignal) {
     const params = new URLSearchParams({ query, limit: String(ownerSearchLimit) });

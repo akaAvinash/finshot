@@ -4,14 +4,17 @@ import { signInStaging } from "./staging-helpers";
 
 const fixture = "http://127.0.0.1:3102/__fixture";
 const ownerPhone = "98765 43227";
+const chartStream = /\/api\/v1\/market\/stream\?instrumentId=/;
+const quoteStream = /\/api\/v1\/market\/stream\?instrumentIds=/;
 
-test.beforeEach(async ({ request }) => {
+test.beforeEach(async ({ page, request }) => {
   expect((await request.post(`${fixture}/reset`)).status()).toBe(204);
+  await page.routeWebSocket(quoteStream, (socket) => socket.close({ code: 1000 }));
 });
 
 test("keeps the Zerodha chart disabled for other FinShot accounts", async ({ page }) => {
   const sockets: string[] = [];
-  await page.routeWebSocket("**/api/v1/market/stream?*", (socket) => { sockets.push(socket.url()); });
+  await page.routeWebSocket(chartStream, (socket) => { sockets.push(socket.url()); });
   const quotes = "/api/v1/market/owner/quotes?instrumentIds=NSE%3ANIFTY50";
   const search = "/api/v1/market/owner/instruments?query=NIFTY&limit=20";
   for (const path of [quotes, search]) expect((await page.request.get(path)).status()).toBe(401);
@@ -30,7 +33,7 @@ test("keeps the Zerodha chart disabled for other FinShot accounts", async ({ pag
 test("checks the FinShot session after a failed WebSocket upgrade and stops if signed out", async ({ page }) => {
   const sockets: WebSocketRoute[] = [];
   let sessionChecks = 0;
-  await page.routeWebSocket("**/api/v1/market/stream?*", (socket) => { sockets.push(socket); });
+  await page.routeWebSocket(chartStream, (socket) => { sockets.push(socket); });
   await page.route("**/api/v1/auth/me", (route) => {
     sessionChecks += 1;
     return route.fulfill({ status: 401, json: { code: "UNAUTHENTICATED", message: "Session ended" } });
@@ -49,7 +52,7 @@ test("checks the FinShot session after a failed WebSocket upgrade and stops if s
 test("retries session validation after a transport failure before reopening the stream", async ({ page }) => {
   const sockets: WebSocketRoute[] = [];
   let sessionChecks = 0;
-  await page.routeWebSocket("**/api/v1/market/stream?*", (socket) => { sockets.push(socket); });
+  await page.routeWebSocket(chartStream, (socket) => { sockets.push(socket); });
   await page.route("**/api/v1/auth/me", async (route) => {
     sessionChecks += 1;
     if (sessionChecks === 1) await route.abort("internetdisconnected");
@@ -68,7 +71,7 @@ test("retries session validation after a transport failure before reopening the 
 
 test("clears the last chart if its session ends after the socket retry budget is used", async ({ page }) => {
   const sockets: WebSocketRoute[] = [];
-  await page.routeWebSocket("**/api/v1/market/stream?*", (socket) => { sockets.push(socket); });
+  await page.routeWebSocket(chartStream, (socket) => { sockets.push(socket); });
   await page.route("**/api/v1/auth/me", (route) => route.fulfill({ status: 401, json: { code: "UNAUTHENTICATED" } }));
   await signInStaging(page, "/markets", ownerPhone);
   await page.clock.install();
@@ -119,7 +122,7 @@ test("wires owner quotes and search independently of the chart stream and demo d
     if (["/api/v1/market/overview", "/api/v1/market/instruments"].includes(url.pathname)) publicMarketRequests.push(url.pathname);
     if (url.pathname === "/api/v1/market/owner/quotes") batches.push(url.searchParams.get("instrumentIds")?.split(",") ?? []);
   });
-  await page.routeWebSocket("**/api/v1/market/stream?*", (socket) => {
+  await page.routeWebSocket(chartStream, (socket) => {
     sockets.push(socket);
     socket.onClose(() => { cancelled.push(socket); });
   });
@@ -284,7 +287,7 @@ test("shows backend quotes and paper figures and keeps their failures independen
   expect(ownerRequests).toEqual([]);
 });
 
-test("refreshes the owner's Dashboard indices and watchlist together without demo fallback", async ({ page, request }) => {
+test("refreshes the owner's Dashboard with delayed quotes when the stream disconnects", async ({ page, request }) => {
   const publicReads: string[] = [];
   const batches: string[][] = [];
   let priceIncrease = 0;
@@ -310,6 +313,7 @@ test("refreshes the owner's Dashboard indices and watchlist together without dem
   const watchlist = page.getByRole("region", { name: "Watchlist" });
   const paper = page.getByRole("region", { name: "Paper performance" });
   await expect(indices).toContainText("23,200.00");
+  await expect(page.getByText(/Delayed quotes/)).toBeVisible();
   await expect(indices).toContainText("NIFTY 50");
   await expect(watchlist.getByRole("listitem").filter({ hasText: "SBIN" })).toContainText("Stale quote");
   await expect(watchlist.getByRole("listitem").filter({ hasText: "HDFCBANK" })).toContainText("Quote unavailable");
@@ -337,6 +341,124 @@ test("refreshes the owner's Dashboard indices and watchlist together without dem
   await page.getByRole("button", { name: "Retry market data" }).click();
   await expect(indices).toContainText("23,210.00");
   await expect(watchlist).toContainText("585.00");
+  expect(publicReads).toEqual([]);
+});
+
+test("streams owner quotes across the Dashboard and Markets, recovers and stops delayed polling", async ({ page }) => {
+  const sockets: WebSocketRoute[] = [];
+  const closed: WebSocketRoute[] = [];
+  const chartSockets: WebSocketRoute[] = [];
+  const httpQuotes: string[] = [];
+  const publicReads: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/v1/market/owner/quotes") httpQuotes.push(request.url());
+    if (path === "/api/v1/market/overview" || path === "/api/v1/market/instruments") publicReads.push(path);
+  });
+  await page.routeWebSocket(quoteStream, (socket) => {
+    sockets.push(socket);
+    socket.onClose(() => { closed.push(socket); });
+  });
+  await page.routeWebSocket(chartStream, (socket) => { chartSockets.push(socket); });
+  await page.clock.install();
+  await signInStaging(page, "/dashboard", ownerPhone);
+  await expect.poll(() => sockets.length).toBe(1);
+
+  const session = {
+    exchange: "NSE", timezone: "Asia/Kolkata", status: "open",
+    opensAt: "2026-11-30T03:45:00Z", closesAt: "2026-11-30T10:00:00Z",
+  };
+  const asOf = await page.evaluate(() => new Date().toISOString());
+  const nifty = "NSE:NIFTY50";
+  const sbin = "NSE:SBIN";
+  const quote = (instrumentId: string, price: number, time = asOf) => ({
+    instrumentId, price, asOf: time, previousClose: price - 10, change: 10, changePercent: 1,
+    open: price - 1, low: price - 2, high: price + 3, volume: null, trend: "up",
+  });
+  const snapshot = (price: number) => JSON.stringify({
+    type: "snapshot", source: "market", session, quotes: [quote(nifty, price), quote(sbin, 675)], unknown: ["NSE:HDFCBANK"],
+  });
+  const status = (state: string, reason?: string) => JSON.stringify({ type: "status", sentAt: asOf, state, reason });
+  const prices = (socket: WebSocketRoute, ...quotes: ReturnType<typeof quote>[]) =>
+    socket.send(JSON.stringify({ type: "quotes", session, quotes }));
+  const ids = (socket: WebSocketRoute) => new URL(socket.url()).searchParams.get("instrumentIds")?.split(",");
+
+  expect(ids(sockets[0])).toEqual(["NSE:NIFTY50", "NSE:BANKNIFTY", "NSE:FINNIFTY", "NSE:RELIANCE", "NSE:HDFCBANK", "NSE:SBIN"]);
+  expect(new URL(sockets[0].url()).searchParams.size).toBe(1);
+  prices(sockets[0], quote(nifty, 25000));
+  const indices = page.getByRole("region", { name: "Zerodha market indices" });
+  const watchlist = page.getByRole("region", { name: /^Watchlist/ });
+  await expect(indices).toContainText("Waiting for quote");
+  sockets[0].send(status("unavailable", "brokerSessionEnded"));
+  await expect(page.getByRole("link", { name: "Reconnect in Brokers" })).toHaveAttribute("href", "/brokers");
+  expect(httpQuotes).toEqual([]);
+  sockets[0].send(snapshot(25100));
+  await expect(page.getByText("Live quotes", { exact: true })).toBeVisible();
+  await expect(indices).toContainText("25,100.00");
+  await expect(watchlist).toContainText("675.00");
+  prices(sockets[0], quote(nifty, 25105), quote(sbin, 676));
+  await expect(indices).toContainText("25,105.00");
+  await expect(watchlist).toContainText("676.00");
+  prices(sockets[0], quote(nifty, 25000, new Date(Date.parse(asOf) - 1000).toISOString()));
+  sockets[0].send(status("stale"));
+  await expect(indices).toContainText("Stale quote");
+  await expect(indices).toContainText("25,105.00");
+  await page.clock.fastForward(16_000);
+  expect(httpQuotes).toEqual([]);
+
+  await sockets[0].close({ code: 1013 });
+  await expect(page.getByText(/Delayed quotes/)).toBeVisible();
+  await expect(indices).toContainText("23,200.00");
+  expect(httpQuotes).toHaveLength(1);
+  await page.clock.fastForward(1600);
+  await expect.poll(() => sockets.length).toBe(2);
+  sockets[1].send(snapshot(25115));
+  await expect(indices).toContainText("25,115.00");
+  await expect(page.getByText(/Delayed quotes/)).toHaveCount(0);
+  await page.clock.fastForward(16_000);
+  expect(httpQuotes).toHaveLength(1);
+  expect(chartSockets).toHaveLength(0);
+
+  await page.goto("/markets");
+  await expect.poll(() => sockets.length).toBe(3);
+  await expect.poll(() => chartSockets.length).toBe(1);
+  await expect.poll(() => closed.includes(sockets[1])).toBe(true);
+  const marketsOverview = page.getByRole("region", { name: "Market overview" });
+  const marketSnapshot = await page.evaluate(() => new Date().toISOString());
+  sockets[2].send(snapshot(25300));
+  prices(sockets[2], quote(nifty, 25330, marketSnapshot), quote(sbin, 685, marketSnapshot));
+  await expect(marketsOverview).toContainText("₹25,330.00");
+  await expect(watchlist).toContainText("₹685.00");
+
+  await page.getByRole("button", { name: "Find instrument" }).click();
+  await page.getByRole("searchbox", { name: "Search instruments" }).fill("mahindra");
+  await page.getByRole("button", { name: "Add M&M to watchlist" }).click();
+  await expect.poll(() => sockets.length).toBe(4);
+  await expect.poll(() => closed.includes(sockets[2])).toBe(true);
+  expect(ids(sockets[3])).toContain("NSE:M&M");
+  expect(chartSockets).toHaveLength(1);
+  await page.keyboard.press("Escape");
+  sockets[3].send(JSON.stringify({
+    type: "snapshot", source: "market", session, quotes: [quote("NSE:M&M", 2880, marketSnapshot)], unknown: [],
+  }));
+  await expect(watchlist).toContainText("₹2,880.00");
+
+  await sockets[3].close({ code: 1000 });
+  await expect(page.getByText(/Delayed quotes/)).toBeVisible();
+  await expect(watchlist).toContainText("₹2,780.00");
+  expect(httpQuotes).toHaveLength(2);
+  await page.getByRole("button", { name: "Retry live prices" }).click();
+  await expect.poll(() => sockets.length).toBe(5);
+  expect(ids(sockets[4])).toEqual(ids(sockets[3]));
+  sockets[4].send(JSON.stringify({
+    type: "snapshot", source: "market", session, quotes: [quote("NSE:M&M", 2885, marketSnapshot)], unknown: [],
+  }));
+  await expect(watchlist).toContainText("₹2,885.00");
+  await expect(page.getByText(/Delayed quotes/)).toHaveCount(0);
+  await sockets[4].close({ code: 4401 });
+  await expect(page.getByRole("heading", { name: "Your session ended" })).toBeVisible();
+  await expect(watchlist).not.toContainText("₹2,885.00");
+  expect(httpQuotes).toHaveLength(2);
   expect(publicReads).toEqual([]);
 });
 

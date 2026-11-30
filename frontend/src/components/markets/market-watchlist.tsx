@@ -12,13 +12,14 @@ import { cn } from "@/lib/utils";
 import { WatchlistToggle } from "./instrument-search";
 import { QuoteChange } from "./market-summary";
 
-export function MarketWatchlist({ instruments, quotes, activeId, ids, canFind, quoteStatuses, onSelect, onToggle, onFind }: {
+export function MarketWatchlist({ instruments, quotes, activeId, ids, canFind, quoteStatuses, showChangeAmount, onSelect, onToggle, onFind }: {
   instruments: Instrument[];
   quotes: ReadonlyMap<string, InstrumentQuote>;
   activeId: string;
   ids: string[];
   canFind: boolean;
   quoteStatuses?: ReadonlyMap<string, string>;
+  showChangeAmount?: boolean;
   onSelect: (id: string) => void;
   onToggle: (instrument: Instrument, add: boolean) => void;
   onFind: (event: MouseEvent<HTMLButtonElement>) => void;
@@ -66,7 +67,7 @@ export function MarketWatchlist({ instruments, quotes, activeId, ids, canFind, q
                     <span className="flex shrink-0 flex-col items-end">
                       {quote && <>
                         <span className="text-sm font-medium tabular-nums">{formatInr(quote.price)}</span>
-                        <QuoteChange quote={quote} />
+                        <QuoteChange quote={quote} includeAmount={showChangeAmount} />
                       </>}
                       {status && <span className="text-right text-xs text-muted-foreground">{status}</span>}
                     </span>

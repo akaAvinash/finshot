@@ -22,10 +22,10 @@ export function ownerQuoteBatch(ids: string[]) {
   return batch.join(",");
 }
 
-export function ownerQuoteStatus(quote: OwnerQuote, session: MarketSession, now: number) {
+export function ownerQuoteStatus(quote: OwnerQuote, session: MarketSession, now: number, stale = false) {
   if (session.status === "closed") return "Market closed";
   if (session.status === "preopen") return "Pre-open";
-  return now - Date.parse(quote.asOf) >= 30_000 ? "Stale quote" : "Latest exchange quote";
+  return stale || now - Date.parse(quote.asOf) >= 30_000 ? "Stale quote" : "Latest exchange quote";
 }
 
 export function latestOwnerQuoteAt(quotes: OwnerQuote[]) {
@@ -33,10 +33,10 @@ export function latestOwnerQuoteAt(quotes: OwnerQuote[]) {
     !latest || Date.parse(asOf) > Date.parse(latest) ? asOf : latest, undefined);
 }
 
-export function useOwnerMarketQuotes(batch: string) {
+export function useOwnerMarketQuotes(batch: string, generation: object) {
   const [revision, setRevision] = useState(0);
   const [now, setNow] = useState(0);
-  const [settled, setSettled] = useState<{ batch: string; revision: number; result: QuoteResult }>();
+  const [settled, setSettled] = useState<{ batch: string; generation: object; revision: number; result: QuoteResult }>();
 
   useEffect(() => {
     if (!batch) return;
@@ -48,10 +48,10 @@ export function useOwnerMarketQuotes(batch: string) {
         const data = await ownerMarketClient.getQuotes(batch, controller.signal);
         if (controller.signal.aborted) return;
         setNow(Date.now());
-        setSettled({ batch, revision, result: { status: "ready", data } });
+        setSettled({ batch, generation, revision, result: { status: "ready", data } });
       } catch (error) {
         if (controller.signal.aborted) return;
-        setSettled({ batch, revision, result: { status: "error", message: stagingError(error, "Market quotes are temporarily unavailable.") } });
+        setSettled({ batch, generation, revision, result: { status: "error", message: stagingError(error, "Market quotes are temporarily unavailable.") } });
       } finally {
         if (!controller.signal.aborted) poll = setTimeout(refresh, 15_000);
       }
@@ -64,8 +64,9 @@ export function useOwnerMarketQuotes(batch: string) {
       clearTimeout(poll);
       clearInterval(clock);
     };
-  }, [batch, revision]);
+  }, [batch, generation, revision]);
 
-  const result: QuoteResult = settled?.batch === batch && settled.revision === revision ? settled.result : { status: "loading" };
+  const result: QuoteResult = settled?.batch === batch && settled.generation === generation && settled.revision === revision
+    ? settled.result : { status: "loading" };
   return { result, now, retry: () => setRevision((current) => current + 1) };
 }

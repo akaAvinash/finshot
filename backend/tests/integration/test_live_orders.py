@@ -631,7 +631,7 @@ def test_arming_ending_during_the_quote_wait_blocks_dispatch(
 
     broker.quote = slow_quote  # type: ignore[method-assign]
     response = submit(browser)
-    assert (response.status_code, code(response)) == (403, "OUTSIDE_TRADING_WINDOW")
+    assert (response.status_code, code(response)) == (403, "LIVE_ORDERS_NOT_ARMED")
     assert broker.place_calls == 0
 
 

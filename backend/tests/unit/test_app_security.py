@@ -195,6 +195,8 @@ def test_no_order_routes_exist(client: TestClient) -> None:
         "/api/v1/live/orders/{clientOrderId}/cancel",
         "/api/v1/live/arming",
         "/api/v1/live/kill-switch",
+        "/api/v1/live/latency-probes",
+        "/api/v1/live/latency-probes/{probeId}",
     }
     paths = {p: ops for p, ops in all_paths.items() if p not in live}
     assert not [p for p in paths if "order" in p.lower()]

@@ -39,8 +39,15 @@ from app.live.broker import (
     BrokerRejected,
     BrokerUnknown,
     OrderBroker,
+    Quote,
 )
-from app.live.models import LiveArming, LiveKillSwitch, LiveSubmission
+from app.live.models import (
+    PROBE_ACTIVE_STATES,
+    LiveArming,
+    LiveKillSwitch,
+    LiveProbe,
+    LiveSubmission,
+)
 from app.live.schemas import ArmingOut, KillSwitchOut, LimitOrderIn, SubmissionOut
 
 logger = structlog.get_logger(__name__)
@@ -50,6 +57,10 @@ IST = ZoneInfo("Asia/Kolkata")
 # request, so a lookup does not yet call it unknown.
 PENDING_GRACE_SECONDS = 30
 CANCEL_CLAIM_GRACE_SECONDS = 30
+# A probe's exit order is dispatched at once; this only bounds a stuck reservation.
+EXIT_DISPATCH_SECONDS = 60
+# A probe needs this much trading window after its hold, before the buy.
+PROBE_WINDOW_MARGIN_SECONDS = 60
 # Margin after the window end within which a reservation can still dispatch.
 _TAG_PREFIX = "FS"
 
@@ -62,6 +73,9 @@ class SubmitResult:
     # broker's reply. None when no broker request was made.
     app_ms: float | None
     broker_ms: float | None
+    # perf_counter_ns marks for probe timings: request start, reservation
+    # committed, request sent, reply received. None when nothing was dispatched.
+    marks: tuple[int, int, int, int] | None = None
 
 
 def _uuid_hex_tag() -> str:
@@ -127,6 +141,8 @@ class LiveOrderService:
         self._sessions = session_factory
         self._broker = broker
         self._clock = clock
+        # Set while probe recovery is unfinished: no new entry orders, exits still go.
+        self.entries_blocked = False
         # In-process view of the kill switch, read with no await before place(): owners
         # with an engage in progress (a count, so overlapping engages cannot clear each
         # other) and owners whose engage this process has committed.
@@ -168,7 +184,19 @@ class LiveOrderService:
                 LiveSubmission.created_at >= self._ist_day_start(now),
             )
         )
-        return int(result.scalar_one())
+        # A running probe's exit is counted until its sell submission row exists.
+        exits = await db.execute(
+            select(func.count())
+            .select_from(LiveProbe)
+            .where(
+                LiveProbe.user_id == user_id,
+                LiveProbe.state.in_(PROBE_ACTIVE_STATES),
+                ~select(LiveSubmission.id)
+                .where(LiveSubmission.id == LiveProbe.sell_client_order_id)
+                .exists(),
+            )
+        )
+        return int(result.scalar_one()) + int(exits.scalar_one())
 
     def _audit(
         self,
@@ -381,7 +409,24 @@ class LiveOrderService:
 
     # --- submit ----------------------------------------------------------------
     async def submit(self, user_id: uuid.UUID, key: uuid.UUID, order: LimitOrderIn) -> SubmitResult:
-        t_start = time.perf_counter_ns()
+        return await self._submit(user_id, key, order)
+
+    async def _submit(
+        self,
+        user_id: uuid.UUID,
+        key: uuid.UUID,
+        order: LimitOrderIn,
+        *,
+        probe: LiveProbe | None = None,
+        exit_probe_id: uuid.UUID | None = None,
+        t_start: int | None = None,
+        quote: Quote | None = None,
+    ) -> SubmitResult:
+        """Submit one order. `probe` makes this the buy leg of a new probe (the
+        probe row is stored in the same transaction as the reservation).
+        `exit_probe_id` makes it the sell leg of a probe: authorized by the
+        probe that bought, so no entry gate applies to it."""
+        t_start = t_start if t_start is not None else time.perf_counter_ns()
         now = self._clock()
         digest = intent_hash(user_id, order)
 
@@ -391,8 +436,15 @@ class LiveOrderService:
             return await self._replay(existing, user_id, digest)
 
         # Freshness is checked before the reservation so a stale quote never
-        # consumes an arming order.
-        await self._require_fresh_quote(order)
+        # consumes an arming order. A probe's exit never waits on this gate.
+        if exit_probe_id is None:
+            if quote is None:
+                await self._require_fresh_quote(order)
+            elif (self._clock() - quote.as_of).total_seconds() > (
+                self._settings.live_quote_max_age_seconds
+            ):
+                # The quote that priced this order went stale while it waited.
+                raise _error(403, "RISK_BLOCKED", "The quote is stale, so the order was not sent.")
 
         row = LiveSubmission(
             id=key,
@@ -407,12 +459,15 @@ class LiveOrderService:
             broker_tag=_uuid_hex_tag(),
             state="pending",
             dispatch_started_at=now,
+            probe_id=probe.id if probe is not None else exit_probe_id,
             created_at=now,
             updated_at=now,
         )
         try:
             async with self._sessions() as db, db.begin():
-                reserved = await self._reserve(db, user_id, order, row, now)
+                reserved = await self._reserve(
+                    db, user_id, order, row, now, probe=probe, exit_leg=exit_probe_id is not None
+                )
         except (IntegrityError, _AlreadyReserved):
             async with self._sessions() as db:
                 existing = await db.get(LiveSubmission, key)
@@ -420,7 +475,17 @@ class LiveOrderService:
                 raise
             return await self._replay(existing, user_id, digest)
 
-        await self._check_dispatch(row, reserved)
+        t_reserved = time.perf_counter_ns()
+        if exit_probe_id is None:
+            if probe is None:
+                await self._check_dispatch(row, reserved)
+            else:
+                await self._check_dispatch(
+                    row,
+                    reserved,
+                    min_room=probe.hold_seconds + PROBE_WINDOW_MARGIN_SECONDS,
+                    quote_as_of=quote.as_of if quote is not None else None,
+                )
 
         t_send = time.perf_counter_ns()
         outcome: str
@@ -458,9 +523,16 @@ class LiveOrderService:
             status_code=status,
             app_ms=(t_send - t_start) / 1e6,
             broker_ms=(t_reply - t_send) / 1e6,
+            marks=(t_start, t_reserved, t_send, t_reply),
         )
 
-    async def _check_dispatch(self, row: LiveSubmission, reserved: tuple[int, datetime]) -> None:
+    async def _check_dispatch(
+        self,
+        row: LiveSubmission,
+        reserved: tuple[int, datetime],
+        min_room: float = 0,
+        quote_as_of: datetime | None = None,
+    ) -> None:
         """Recheck authorization immediately before the broker call.
 
         The reservation can have waited on a lock or the quote, and a kill switch
@@ -496,17 +568,31 @@ class LiveOrderService:
         ):
             await self._record_outcome(row.id, "rejected", None, code="KILL_SWITCH_ENGAGED")
             raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
-        if self._clock() >= row.dispatch_deadline:
+        if quote_as_of is not None and (self._clock() - quote_as_of).total_seconds() > (
+            self._settings.live_quote_max_age_seconds
+        ):
+            # The quote that priced this order went stale while it waited: never sent.
+            await self._record_outcome(row.id, "rejected", None, code="RISK_BLOCKED")
+            raise _error(403, "RISK_BLOCKED", "The quote is stale, so the order was not sent.")
+        if self.entries_blocked:
+            # Probe recovery began after this order was reserved. Probe exits never
+            # come through here; every ordinary order waits.
+            await self._record_outcome(row.id, "rejected", None, code="RISK_BLOCKED")
+            raise _error(
+                403, "RISK_BLOCKED", "Earlier probes are still being ended; try again shortly."
+            )
+        room = (row.dispatch_deadline - self._clock()).total_seconds()
+        if room <= 0 or room < min_room:
             await self._record_outcome(row.id, "rejected", None, code="DISPATCH_EXPIRED")
             raise _error(
                 403, "OUTSIDE_TRADING_WINDOW", "Arming or the trading window ended; not sent."
             )
 
-    async def _require_fresh_quote(self, order: LimitOrderIn) -> None:
-        if not self._allowed(order.instrument_id):
+    async def fresh_quote(self, instrument_id: str) -> Quote:
+        if not self._allowed(instrument_id):
             raise _error(403, "RISK_BLOCKED", "That instrument is not enabled for live orders.")
         try:
-            quote = await self._broker.quote(order.instrument_id)
+            quote = await self._broker.quote(instrument_id)
         except Exception:
             raise _error(
                 403, "RISK_BLOCKED", "No current quote, so the order was not sent."
@@ -514,6 +600,10 @@ class LiveOrderService:
         age = (self._clock() - quote.as_of).total_seconds()
         if age > self._settings.live_quote_max_age_seconds:
             raise _error(403, "RISK_BLOCKED", "The quote is stale, so the order was not sent.")
+        return quote
+
+    async def _require_fresh_quote(self, order: LimitOrderIn) -> None:
+        await self.fresh_quote(order.instrument_id)
 
     async def _reserve(
         self,
@@ -522,11 +612,39 @@ class LiveOrderService:
         order: LimitOrderIn,
         row: LiveSubmission,
         now: datetime,
+        *,
+        probe: LiveProbe | None = None,
+        exit_leg: bool = False,
     ) -> tuple[int, datetime]:
         settings = self._settings
         await self._lock_account(db, user_id)
+        now = self._clock()  # the lock may have waited: judge the window on a fresh clock
         if await db.get(LiveSubmission, row.id) is not None:
             raise _AlreadyReserved
+        if exit_leg:
+            # Authorized by the probe that bought: it only reduces that position,
+            # so the kill switch, arming, window and daily limit do not apply.
+            row.dispatch_deadline = now + timedelta(seconds=EXIT_DISPATCH_SECONDS)
+            db.add(row)
+            self._audit(
+                db,
+                user_id,
+                "live.order.reserved",
+                str(row.id),
+                now,
+                instrument=order.instrument_id,
+                side=order.side,
+                quantity=order.quantity,
+                product=order.product,
+                validity=order.validity,
+                probe=str(row.probe_id),
+            )
+            await db.flush()
+            return (0, now)
+        if self.entries_blocked:
+            raise _error(
+                403, "RISK_BLOCKED", "Earlier probes are still being ended; try again shortly."
+            )
         kill = await db.get(LiveKillSwitch, user_id)
         if kill is not None and kill.engaged:
             raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
@@ -540,8 +658,27 @@ class LiveOrderService:
             or not arming.active
             or arming.expires_at <= now
             or arming.instrument_id != order.instrument_id
-            or arming.orders_remaining < 1
         ):
+            raise _error(403, "LIVE_ORDERS_NOT_ARMED", "Arm live orders for this instrument first.")
+        reserved_by = (
+            await db.execute(
+                select(LiveProbe.id)
+                .where(
+                    LiveProbe.user_id == user_id,
+                    LiveProbe.instrument_id == order.instrument_id,
+                    LiveProbe.product == order.product,
+                    LiveProbe.state.in_(PROBE_ACTIVE_STATES),
+                )
+                .limit(1)
+            )
+        ).first()
+        if reserved_by is not None:
+            raise _error(
+                409,
+                "LIVE_POSITION_RESERVED",
+                "A latency probe holds this instrument; wait for it to finish.",
+            )
+        if arming.orders_remaining < (2 if probe is not None else 1):
             raise _error(403, "LIVE_ORDERS_NOT_ARMED", "Arm live orders for this instrument first.")
         start, end = self._window(now)
         if not start <= now < end:
@@ -552,12 +689,22 @@ class LiveOrderService:
             raise _error(403, "LIVE_LIMIT_EXCEEDED", "The quantity is above the live limit.")
         if order.quantity * order.limit_price_paise > settings.live_max_order_value_paise:
             raise _error(403, "LIVE_LIMIT_EXCEEDED", "The order value is above the live limit.")
-        if await self._orders_today(db, user_id, now) >= settings.live_max_orders_per_day:
+        needed = 2 if probe is not None else 1
+        if await self._orders_today(db, user_id, now) + needed > settings.live_max_orders_per_day:
             raise _error(403, "LIVE_LIMIT_EXCEEDED", "The daily live order limit is used up.")
         if order.limit_price_paise % settings.live_tick_size_paise != 0:
             raise ApiError(400, "INVALID_REQUEST", "The price is not a multiple of the tick size.")
-        arming.orders_remaining -= 1
         row.dispatch_deadline = min(arming.expires_at, end)
+        if probe is not None:
+            room = (row.dispatch_deadline - now).total_seconds()
+            if room < probe.hold_seconds + PROBE_WINDOW_MARGIN_SECONDS:
+                raise _error(
+                    403,
+                    "OUTSIDE_TRADING_WINDOW",
+                    "Not enough arming or trading window left for the probe and its hold.",
+                )
+            db.add(probe)  # stored with the reservation, under the account lock
+        arming.orders_remaining -= needed  # a probe reserves both its orders
         db.add(row)
         self._audit(
             db,

@@ -17,11 +17,14 @@ from fastapi import APIRouter, Depends, Header, Path, Request, Response
 from app.api.routes.auth import Auth, OptionalSession, ensure_stepped_up, tester_denied
 from app.auth.service import SessionInfo
 from app.core.errors import ApiError
+from app.live.probe import LiveProbeService
 from app.live.schemas import (
     ArmingOut,
     ArmRequestIn,
     KillSwitchIn,
     KillSwitchOut,
+    LatencyProbeIn,
+    LatencyProbeOut,
     LimitOrderIn,
     SubmissionOut,
 )
@@ -79,6 +82,16 @@ def _service(request: Request) -> LiveOrderService:
 
 
 Service = Annotated[LiveOrderService, Depends(_service)]
+
+
+def _probes(request: Request) -> LiveProbeService:
+    probes = request.app.state.live_probes
+    if probes is None:
+        raise ApiError(503, "LIVE_ORDERS_UNAVAILABLE", "Live orders are not available.")
+    return probes  # type: ignore[no-any-return]
+
+
+Probes = Annotated[LiveProbeService, Depends(_probes)]
 
 
 def _key(value: str) -> uuid.UUID:
@@ -209,3 +222,38 @@ async def set_kill_switch(
     return await service.set_kill_switch(
         session.user_id, engaged=body.engaged, revision=body.revision
     )
+
+
+@router.post(
+    "/latency-probes",
+    response_model=LatencyProbeOut,
+    status_code=202,
+    operation_id="startLatencyProbe",
+    responses=_ERRORS,
+    response_model_exclude_none=True,
+)
+async def start_latency_probe(
+    session: SteppedUp,
+    service: Service,
+    probes: Probes,
+    response: Response,
+    body: LatencyProbeIn,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
+) -> LatencyProbeOut:
+    service.require_enabled()
+    started = await probes.start(session.user_id, _key(idempotency_key), body)
+    response.status_code = started.status_code
+    return started.probe
+
+
+@router.get(
+    "/latency-probes/{probeId}",
+    response_model=LatencyProbeOut,
+    operation_id="getLatencyProbe",
+    responses=_ERRORS,
+    response_model_exclude_none=True,
+)
+async def get_latency_probe(
+    session: Viewer, probes: Probes, probe_id: Annotated[str, Path(alias="probeId")]
+) -> LatencyProbeOut:
+    return await probes.get(session.user_id, _key(probe_id))

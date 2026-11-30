@@ -19,6 +19,7 @@ from sqlalchemy import (
     Uuid,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -116,3 +117,41 @@ class LiveKillSwitch(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_by: Mapped[str] = mapped_column(String(8))
     reason: Mapped[str | None] = mapped_column(String(64))
+
+
+PROBE_ACTIVE_STATES = ("buying", "reconciling", "holding", "selling")
+
+
+class LiveProbe(Base):
+    """One latency probe: a buy, a hold and a sell of one position, with every
+    hop timed. `id` is the client's Idempotency-Key. `marks` holds the
+    monotonic marks T1 to T8 in microseconds after T0."""
+
+    __tablename__ = "live_probes"
+    __table_args__ = (
+        Index("ix_live_probes_user_id_state", "user_id", "state"),
+        CheckConstraint(
+            "state IN ('buying', 'reconciling', 'holding', 'selling', 'completed',"
+            " 'not_filled', 'exit_failed', 'refused')",
+            name="state_valid",
+        ),
+        CheckConstraint("quantity >= 1 AND hold_seconds >= 0", name="amounts_valid"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    intent_hash: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(12))
+    instrument_id: Mapped[str] = mapped_column(String(64))
+    quantity: Mapped[int] = mapped_column(Integer)
+    product: Mapped[str] = mapped_column(String(3))
+    max_buy_price_paise: Mapped[int] = mapped_column(Integer)
+    hold_seconds: Mapped[int] = mapped_column(Integer)
+    buy_client_order_id: Mapped[uuid.UUID] = mapped_column(Uuid)
+    sell_client_order_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    failure_code: Mapped[str | None] = mapped_column(String(24))
+    held_quantity: Mapped[int | None] = mapped_column(Integer)
+    realized_pnl_paise: Mapped[int | None] = mapped_column(Integer)
+    marks: Mapped[dict[str, int]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

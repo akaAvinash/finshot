@@ -11,8 +11,8 @@ async function read<T>(response: Response, isExpected: (value: unknown) => value
   return payload;
 }
 
-export async function armLiveInstrument(instrumentId: string) {
-  return read(await writeAccount(armingPath, "PUT", { instrumentId, durationSeconds: 600, maxOrders: 2 }), isLiveArming);
+export async function armLiveInstrument(instrumentId: string, signal?: AbortSignal) {
+  return read(await writeAccount(armingPath, "PUT", { instrumentId, durationSeconds: 600, maxOrders: 2 }, signal), isLiveArming);
 }
 
 export async function disarmLiveInstrument() {

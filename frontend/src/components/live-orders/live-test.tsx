@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { OwnerInstrumentSearch } from "@/components/markets/instrument-search";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input, Label } from "@/components/ui/input";
@@ -11,9 +12,10 @@ import {
 import { isActiveProbe, liveInstrumentPattern, type LiveArming, type LiveKillSwitch, type LiveProbe } from "@/lib/api/live-orders";
 import { formatInr } from "@/lib/format";
 import { LiveProbeResult } from "./live-probe-result";
+import { probeQuoteBlock, quoteAgeMs, readProbeQuote, suggestedBuyPricePaise, useProbeQuote } from "./use-probe-quote";
 
-const minProbeQuantity = 1;
-const maxProbeQuantity = 5;
+const probeQuantity = 1;
+const maxOrderValuePaise = 50_000;
 
 type Props = {
   initialArming: LiveArming | null;
@@ -54,10 +56,13 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbe }: Pro
   const [stepUpUntil, setStepUpUntil] = useState<string>();
   const [entriesUnavailable, setEntriesUnavailable] = useState(false);
   const [instrument, setInstrument] = useState(initialArming?.armed ? initialArming.instrumentId : "");
-  const [maxPrice, setMaxPrice] = useState("");
-  const [quantityInput, setQuantityInput] = useState(String(minProbeQuantity));
+  const [priceOverride, setPriceOverride] = useState<string>();
+  const activeBuy = useRef<AbortController | null>(null);
+  const { result: quoteResult, now } = useProbeQuote(instrument);
   const probeId = trackedProbe?.id;
   const pendingStart = trackedProbe?.pendingStart === true;
+
+  useEffect(() => () => activeBuy.current?.abort(), []);
 
   useEffect(() => {
     if (!stepUpUntil) return;
@@ -169,22 +174,65 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbe }: Pro
   const canDismissMissingProbe = lookupError?.missing && !pendingStart && !probe;
   const probePending = !!probeId && (probe?.probeId !== probeId.toLowerCase() ||
     isActiveProbe(probe) || switchCheckedForProbe !== probe.probeId);
-  const instrumentId = instrument.trim().toUpperCase();
+  const quote = quoteResult.status === "ready" ? quoteResult.quote : undefined;
+  const quoteBlock = probeQuoteBlock(quoteResult, now);
+  const suggestedPrice = quote && !quoteBlock ? suggestedBuyPricePaise(quote.price) : undefined;
+  const maxPrice = priceOverride ?? (suggestedPrice === undefined ? "" : String(suggestedPrice));
   const maxBuyPricePaise = /^[0-9]+$/.test(maxPrice) ? Number(maxPrice) : 0;
   const validPrice = Number.isSafeInteger(maxBuyPricePaise) && maxBuyPricePaise > 0;
-  const quantity = Number(quantityInput);
-  const validQuantity = Number.isInteger(quantity) && quantity >= minProbeQuantity && quantity <= maxProbeQuantity;
-  const canArm = !!stepUpUntil && !killSwitch.engaged && !entriesUnavailable && !probePending && !busy && !killBusy;
-  const canStart = canArm && !!armed && armed.instrumentId === instrumentId && armed.ordersRemaining >= 2 &&
-    validPrice && validQuantity;
+  const exceedsCap = validPrice && maxBuyPricePaise * probeQuantity > maxOrderValuePaise;
+  const canStart = !!stepUpUntil && !killSwitch.engaged && !entriesUnavailable && !probePending && !busy && !killBusy &&
+    liveInstrumentPattern.test(instrument) && validPrice && !exceedsCap && !quoteBlock;
+
+  function selectInstrument(id: string) {
+    if (id === instrument) return;
+    setInstrument(id);
+    setPriceOverride(undefined);
+    setError("");
+  }
 
   async function start() {
-    if (!canStart || !armed) return;
+    const initialBlock = probeQuoteBlock(quoteResult, Date.now());
+    if (initialBlock) {
+      setError(initialBlock);
+      return;
+    }
+    const controller = new AbortController();
+    activeBuy.current = controller;
+    try {
+      const confirmed = armed?.instrumentId === instrument && armed.ordersRemaining >= 2 && Date.parse(armed.expiresAt) > Date.now()
+        ? armed : await armLiveInstrument(instrument, controller.signal);
+      if (controller.signal.aborted) return;
+      setArming(confirmed);
+      if (!confirmed.armed || confirmed.instrumentId !== instrument || confirmed.ordersRemaining < 2 || Date.parse(confirmed.expiresAt) <= Date.now()) {
+        setError("The probe needs two available live orders for the buy and exit.");
+        return;
+      }
+      if (probeQuoteBlock(quoteResult, Date.now())) {
+        const updated = await readProbeQuote(instrument, AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]));
+        if (controller.signal.aborted) return;
+        const block = probeQuoteBlock({ status: "ready", ...updated }, Date.now());
+        if (block) {
+          setError(block);
+          return;
+        }
+      }
+      if (!stepUpUntil || Date.parse(stepUpUntil) <= Date.now()) {
+        setError("Verify a current authenticator code to continue.");
+        return;
+      }
+      await submitProbe(instrument);
+    } finally {
+      activeBuy.current = null;
+    }
+  }
+
+  async function submitProbe(instrumentId: string) {
     const id = crypto.randomUUID();
     const previousId = probeId;
     showProbeInUrl(id, true);
     try {
-      const result = await startLiveProbe({ instrumentId: armed.instrumentId, maxBuyPricePaise, quantity }, id);
+      const result = await startLiveProbe({ instrumentId, maxBuyPricePaise, quantity: probeQuantity }, id);
       if (result.probeId !== id) throw new AuthError(502);
       showProbeInUrl(id);
       setProbe(result);
@@ -251,40 +299,41 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbe }: Pro
           {armed ? `${armed.instrumentId} · ${armed.ordersRemaining} orders remaining · expires ${new Date(armed.expiresAt).toLocaleTimeString()}`
             : arming === null ? "Arming status unavailable." : "Disarmed"}
         </p>
-        <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
-          event.preventDefault();
-          if (!canArm || !liveInstrumentPattern.test(instrumentId)) return;
-          void run(async () => setArming(await armLiveInstrument(instrumentId)), "Could not confirm arming.");
-        }}>
-          <div className="space-y-1">
+        <OwnerInstrumentSearch onSelect={selectInstrument} disabled={busy || probePending} />
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="grid gap-1">
             <Label htmlFor="live-instrument">NSE instrument ID</Label>
-            <Input id="live-instrument" value={instrument} onChange={(event) => setInstrument(event.target.value)}
-              placeholder="NSE:SYMBOL" autoComplete="off" spellCheck={false} required />
+            <Input id="live-instrument" value={instrument} placeholder="Select an instrument" readOnly />
           </div>
-          <Button type="submit" variant="outline" disabled={!canArm || !liveInstrumentPattern.test(instrumentId)}>Arm instrument</Button>
           <Button variant="ghost" disabled={busy || !armed} onClick={() => {
             void run(async () => setArming(await disarmLiveInstrument()), "Could not confirm disarming.");
           }}>Disarm</Button>
-        </form>
+        </div>
       </Card>
 
       <Card aria-labelledby="live-probe-title" className="space-y-3 p-4">
         <h2 id="live-probe-title" className="font-semibold">Latency probe</h2>
+        <p className="text-sm text-muted-foreground">1 share · MIS · ₹500 maximum order value</p>
+        {instrument && <section aria-label="Selected instrument quote" className="space-y-2">
+          <dl className="grid max-w-sm grid-cols-3 gap-3 text-sm tabular-nums">
+            <div><dt className="text-muted-foreground">Last price</dt><dd>{quote ? formatInr(quote.price) : "Unavailable"}</dd></div>
+            <div><dt className="text-muted-foreground">Bid</dt><dd>Unavailable</dd></div>
+            <div><dt className="text-muted-foreground">Ask</dt><dd>Unavailable</dd></div>
+          </dl>
+          {quote && <p className="text-xs text-muted-foreground">Quote age <time dateTime={quote.asOf}>
+            {Math.max(0, quoteAgeMs(quote, now) / 1000).toFixed(1)} s
+          </time></p>}
+          {quoteBlock && <p className="text-sm text-muted-foreground">{quoteBlock}</p>}
+        </section>}
         <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
           event.preventDefault();
+          if (!canStart || activeBuy.current) return;
           void run(start, "Could not start the probe.");
         }}>
           <div className="grid gap-1">
-            <Label htmlFor="live-quantity">Quantity</Label>
-            <Input id="live-quantity" type="number" min={minProbeQuantity} max={maxProbeQuantity} step={1}
-              value={quantityInput} onChange={(event) => setQuantityInput(event.target.value)} inputMode="numeric"
-              aria-invalid={!validQuantity} aria-describedby="live-quantity-range" required className="w-24" />
-            <span id="live-quantity-range" className="sr-only">Enter a whole number from {minProbeQuantity} to {maxProbeQuantity}.</span>
-          </div>
-          <div className="grid gap-1">
             <Label htmlFor="live-max-price">Maximum buy price (paise)</Label>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <Input id="live-max-price" value={maxPrice} onChange={(event) => setMaxPrice(event.target.value)}
+              <Input id="live-max-price" value={maxPrice} disabled={busy || probePending} onChange={(event) => setPriceOverride(event.target.value)}
                 inputMode="numeric" pattern="[0-9]+" aria-describedby={validPrice ? "live-max-price-rupees" : undefined}
                 required className="w-36" />
               {validPrice && <span id="live-max-price-rupees" className="text-sm font-medium tabular-nums">
@@ -292,8 +341,9 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbe }: Pro
               </span>}
             </div>
           </div>
-          <Button type="submit" disabled={!canStart}>Start live probe</Button>
+          <Button type="submit" disabled={!canStart}>Buy</Button>
         </form>
+        {exceedsCap && <p className="text-sm text-negative" role="alert">Maximum buy price exceeds the ₹500 order limit.</p>}
         {probeId && (
           <div className="space-y-2 border-t border-border pt-3">
             <p className="break-all text-sm text-muted-foreground">Probe {probeId}</p>

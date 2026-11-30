@@ -15,6 +15,8 @@ type Endpoint = {
 const endpoints = new Map<string, Endpoint>([
   ["market/instruments", { methods: ["GET"], account: false, queryKeys: ["query"] }],
   ["market/overview", { methods: ["GET"], account: false }],
+  ["market/owner/instruments", { methods: ["GET"], account: true, queryKeys: ["query", "limit"] }],
+  ["market/owner/quotes", { methods: ["GET"], account: true, queryKeys: ["instrumentIds"] }],
   ["brokers/preview", { methods: ["GET"], account: true }],
   ["broker-connections", { methods: ["GET"], account: true }],
   ["broker-connections/authorizations", { methods: ["POST"], account: true }],

@@ -4,6 +4,38 @@ const probesPath = "/api/v1/live/latency-probes";
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const error = (status, code, message = code) => [status, { code, message }];
 const now = () => new Date().toISOString();
+const instruments = [
+  { id: "NSE:M&M", symbol: "M&M", name: "Mahindra & Mahindra", aliases: ["mahindra"] },
+  { id: "NSE:ETERNAL", symbol: "ETERNAL", name: "Eternal Limited", aliases: [] },
+].map((item) => ({ ...item, exchange: "NSE", currency: "INR", kind: "equity" }));
+const prices = new Map([["NSE:M&M", 250], ["NSE:ETERNAL", 100.05]]);
+
+export function probeInstruments(query, limit) {
+  const term = query?.trim().toLowerCase();
+  if (!term || limit !== "20") return error(400, "INVALID_REQUEST");
+  const matching = instruments.filter(({ id, symbol, name, aliases }) =>
+    [id, symbol, name, ...aliases].some((candidate) => candidate.toLowerCase().includes(term)));
+  return [200, { source: "market", instruments: matching, truncated: false }];
+}
+
+export function probeQuotes(instrumentIds, mode) {
+  const id = instrumentIds?.split(",")[0];
+  if (!id || id !== instrumentIds) return error(400, "INVALID_REQUEST");
+  if (mode === "unavailable") return error(503, "MARKET_DATA_UNAVAILABLE");
+  const currentTime = Date.now();
+  const price = (prices.get(id) ?? 0) + (mode === "moving" && id === "NSE:ETERNAL" ? 1.25 : 0);
+  const asOf = new Date(currentTime - (mode === "stale" ? 10_000 : 0)).toISOString();
+  return [200, {
+    source: "market", unknown: price ? [] : [id],
+    session: {
+      exchange: "NSE", timezone: "Asia/Kolkata", status: mode === "closed" ? "closed" : "open",
+      opensAt: new Date(currentTime - 3_600_000).toISOString(),
+      closesAt: new Date(currentTime + (mode === "closed" ? -60_000 : 3_600_000)).toISOString(),
+    },
+    quotes: price ? [{ instrumentId: id, price, previousClose: price - 1, change: 1, changePercent: 1,
+      open: price - 1, high: price + 1, low: price - 1, volume: 100, trend: "up", asOf }] : [],
+  }];
+}
 
 export function createLiveOrdersFixture() {
   let mode = "disabled";
@@ -32,8 +64,11 @@ export function createLiveOrdersFixture() {
         return [200, arming];
       }
       if (killSwitch.engaged) return error(403, "LIVE_KILL_SWITCH_ENGAGED");
-      if (method !== "PUT" || body?.instrumentId !== "NSE:M&M" || body.maxOrders !== 2 || body.durationSeconds !== 600) {
+      if (method !== "PUT" || body?.maxOrders !== 2 || body.durationSeconds !== 600) {
         return error(400, "INVALID_REQUEST");
+      }
+      if (!prices.has(body.instrumentId) || (mode === "restricted" && body.instrumentId !== "NSE:M&M")) {
+        return error(404, "NOT_FOUND", "That instrument is not enabled for live orders.");
       }
       arming = { armed: true, instrumentId: body.instrumentId, ordersRemaining: 2, armedAt: now(),
         expiresAt: new Date(Date.now() + body.durationSeconds * 1000).toISOString() };
@@ -54,12 +89,14 @@ export function createLiveOrdersFixture() {
       if (probes.has(key)) return [200, probes.get(key).probe];
       if (killSwitch.engaged) return error(403, "LIVE_KILL_SWITCH_ENGAGED");
       if (!arming.armed) return error(403, "LIVE_ORDERS_NOT_ARMED");
-      if (body?.instrumentId !== arming.instrumentId || !Number.isInteger(body.quantity) ||
-          body.quantity < 1 || body.quantity > 5 || body.product !== "MIS" ||
+      if (body?.instrumentId !== arming.instrumentId || body.quantity !== 1 || body.product !== "MIS" ||
           body.holdSeconds !== 300 || !Number.isInteger(body.maxBuyPricePaise) || body.maxBuyPricePaise <= 0) {
         return error(400, "INVALID_REQUEST");
       }
-      if (body.maxBuyPricePaise < 25000) return error(403, "RISK_BLOCKED", "The best ask is above the maximum buy price.");
+      if (body.maxBuyPricePaise > 50_000) return error(403, "LIVE_LIMIT_EXCEEDED", "The order value is above the live limit.");
+      if (body.maxBuyPricePaise < Math.round(prices.get(body.instrumentId) * 100)) {
+        return error(403, "RISK_BLOCKED", "The best ask is above the maximum buy price.");
+      }
 
       const { instrumentId, quantity, holdSeconds } = body;
       const probe = { probeId: key, state: "buying", instrumentId, quantity, holdSeconds,

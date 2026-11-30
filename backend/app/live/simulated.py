@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import secrets
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -31,6 +32,7 @@ class SimulatedBroker:
     def __init__(self, clock: Callable[[], datetime]) -> None:
         self._clock = clock
         self._ids = itertools.count(1)
+        self._run_id = secrets.token_hex(3).upper()  # unique per broker instance
         self._orders: dict[str, BrokerOrderRecord] = {}
         self._quotes: dict[str, tuple[int, int]] = {}
         self._positions: dict[tuple[str, str], int] = {}
@@ -124,7 +126,7 @@ class SimulatedBroker:
     # --- internals -----------------------------------------------------------
     def _create(self, order: BrokerOrder) -> BrokerOrderRecord:
         now = self._clock()
-        broker_order_id = f"SIM{next(self._ids):08d}"
+        broker_order_id = f"SIM{self._run_id}{next(self._ids):06d}"
         bid, ask = self._quotes.get(order.instrument_id, (0, 0))
         marketable = (order.side == "BUY" and ask and order.limit_price_paise >= ask) or (
             order.side == "SELL" and bid and order.limit_price_paise <= bid

@@ -530,3 +530,109 @@ def test_the_audit_trail_records_arming_orders_and_the_kill_switch(
     assert "tag" not in metadata and "token" not in str(metadata).lower()
     assert broker.place_calls == 1
     _ = timedelta  # keep the import used by future clock-based cases
+
+
+# ------------------------------------------------------- overlap and recovery
+
+
+def _owner() -> uuid.UUID:
+    return uuid.UUID(str(db_rows(DB_URL or "", "SELECT id FROM users")[0]["id"]))
+
+
+def test_arming_and_engaging_the_kill_switch_overlap_safely(live: Callable[..., LiveSetup]) -> None:
+    _browser, _broker, client = live()
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    owner = _owner()
+
+    async def race() -> None:
+        results = await asyncio.gather(
+            service.arm(owner, instrument_id=SBIN, duration_seconds=600, max_orders=2),
+            service.set_kill_switch(owner, engaged=True, revision=0),
+            return_exceptions=True,
+        )
+        assert not isinstance(results[1], BaseException)
+
+    client.portal.call(race)  # type: ignore[union-attr]
+    arming = client.portal.call(service.get_arming, owner)  # type: ignore[union-attr]
+    assert arming.armed is False  # an engaged switch never leaves live arming
+
+
+def test_a_retry_with_the_last_allowance_replays_instead_of_failing(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, broker, client = live()
+    assert arm(browser, orders=1).status_code == 200
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    owner, key, body = _owner(), uuid.uuid4(), LimitOrderIn(**order())
+
+    async def both() -> list[Any]:
+        return list(
+            await asyncio.gather(service.submit(owner, key, body), service.submit(owner, key, body))
+        )
+
+    results = client.portal.call(both)  # type: ignore[union-attr]
+    assert sorted(r.status_code for r in results) == [200, 201]
+    assert broker.place_calls == 1
+
+
+def test_arming_ending_during_the_quote_wait_blocks_dispatch(
+    live: Callable[..., LiveSetup], clock: FakeClock
+) -> None:
+    browser, broker, _ = live()
+    assert arm(browser, seconds=60).status_code == 200
+    original = broker.quote
+
+    async def slow_quote(instrument_id: str) -> Any:
+        clock.advance(61)  # arming ends while the quote is being fetched
+        return await original(instrument_id)
+
+    broker.quote = slow_quote  # type: ignore[method-assign]
+    response = submit(browser)
+    assert (response.status_code, code(response)) == (403, "OUTSIDE_TRADING_WINDOW")
+    assert broker.place_calls == 0
+
+
+def test_a_late_definitive_rejection_settles_an_unknown_order(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, _broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    key = uuid.uuid4()
+    assert submit(browser, key=str(key)).status_code == 201
+    row = client.portal.call(service._record_outcome, key, "rejected", None)  # type: ignore[union-attr]
+    assert row.state == "acknowledged"  # an acknowledgement is never overwritten
+
+
+def test_a_stale_cancel_claim_does_not_block_a_retry(
+    live: Callable[..., LiveSetup], clock: FakeClock
+) -> None:
+    browser, broker, _ = ready(live)
+    key = resting_order(browser, broker)
+    db_rows(
+        DB_URL or "",
+        "UPDATE live_submissions SET cancel_state = 'requested', cancel_requested_at = :now WHERE id = :k",
+        k=uuid.UUID(key),
+        now=clock.now,
+    )
+    fresh = browser.send("POST", f"{ORDERS}/{key}/cancel", headers=browser.headers())
+    assert fresh.status_code == 202 and broker.cancel_calls == 0  # claim is recent
+    clock.advance(31)
+    open_step_up(clock)
+    retried = browser.send("POST", f"{ORDERS}/{key}/cancel", headers=browser.headers())
+    assert retried.status_code == 202 and broker.cancel_calls == 1
+
+
+def test_lookup_stays_available_when_new_orders_are_disabled(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, _, _ = ready(live)
+    key = str(uuid.uuid4())
+    assert submit(browser, key=key).status_code == 201
+    off, _, _ = live(live_orders_enabled=False)
+    assert off.get(f"{ORDERS}/{key}").status_code == 200
+    assert (submit(off).status_code, code(submit(off))) == (503, "LIVE_ORDERS_UNAVAILABLE")
+
+
+def test_simulated_order_ids_do_not_repeat_across_brokers(clock: FakeClock) -> None:
+    first, second = SimulatedBroker(clock), SimulatedBroker(clock)
+    assert first._run_id != second._run_id

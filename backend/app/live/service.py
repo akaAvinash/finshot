@@ -13,6 +13,7 @@ the kill switch skip the entry gates."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import secrets
@@ -48,6 +49,7 @@ IST = ZoneInfo("Asia/Kolkata")
 # A pending submission younger than this may still be in flight in another
 # request, so a lookup does not yet call it unknown.
 PENDING_GRACE_SECONDS = 30
+CANCEL_CLAIM_GRACE_SECONDS = 30
 # Margin after the window end within which a reservation can still dispatch.
 _TAG_PREFIX = "FS"
 
@@ -104,6 +106,10 @@ def _status_for_existing(row: LiveSubmission) -> int:
     return 200 if row.state in ("acknowledged", "rejected") else 202
 
 
+class _AlreadyReserved(Exception):
+    """The idempotency key was stored by a concurrent request."""
+
+
 def _error(status: int, code: str, message: str) -> ApiError:
     return ApiError(status, code, message)
 
@@ -123,6 +129,17 @@ class LiveOrderService:
         self._clock = clock
 
     # --- helpers -------------------------------------------------------------
+    def require_enabled(self) -> None:
+        if not self._settings.live_orders_enabled:
+            raise _error(503, "LIVE_ORDERS_UNAVAILABLE", "Live orders are not available.")
+
+    @staticmethod
+    async def _lock_account(db: AsyncSession, user_id: uuid.UUID) -> None:
+        """Serialize arming, kill switch and reservations for one account."""
+        await db.execute(
+            select(func.pg_advisory_xact_lock(func.hashtextextended(f"live:{user_id}", 0)))
+        )
+
     def _window(self, now: datetime) -> tuple[datetime, datetime]:
         local = now.astimezone(IST)
         start = day_time.fromisoformat(self._settings.live_window_start)
@@ -200,6 +217,7 @@ class LiveOrderService:
     ) -> KillSwitchOut:
         now = self._clock()
         async with self._sessions() as db, db.begin():
+            await self._lock_account(db, user_id)
             row = (
                 await db.execute(
                     select(LiveKillSwitch)
@@ -259,6 +277,7 @@ class LiveOrderService:
             raise _error(404, "NOT_FOUND", "That instrument is not enabled for live orders.")
         now = self._clock()
         async with self._sessions() as db, db.begin():
+            await self._lock_account(db, user_id)
             kill = await db.get(LiveKillSwitch, user_id)
             if kill is not None and kill.engaged:
                 raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
@@ -314,7 +333,7 @@ class LiveOrderService:
 
         # Freshness is checked before the reservation so a stale quote never
         # consumes an arming order.
-        await self._require_fresh_quote(order, now)
+        await self._require_fresh_quote(order)
 
         row = LiveSubmission(
             id=key,
@@ -335,12 +354,21 @@ class LiveOrderService:
         try:
             async with self._sessions() as db, db.begin():
                 await self._reserve(db, user_id, order, row, now)
-        except IntegrityError:
+        except (IntegrityError, _AlreadyReserved):
             async with self._sessions() as db:
                 existing = await db.get(LiveSubmission, key)
             if existing is None:
                 raise
             return await self._replay(existing, user_id, digest)
+
+        # The reservation can have waited on a lock or the quote; never dispatch
+        # after arming or the trading window has ended. The order is recorded as
+        # rejected (not sent) and its arming allowance is not returned.
+        if self._clock() >= row.dispatch_deadline:
+            await self._record_outcome(key, "rejected", None, code="DISPATCH_EXPIRED")
+            raise _error(
+                403, "OUTSIDE_TRADING_WINDOW", "Arming or the trading window ended; not sent."
+            )
 
         t_send = time.perf_counter_ns()
         outcome: str
@@ -368,7 +396,11 @@ class LiveOrderService:
         t_reply = time.perf_counter_ns()
 
         updated = await self._record_outcome(key, outcome, broker_order_id)
-        status = {"acknowledged": 201, "rejected": 422, "unknown": 202}[outcome]
+        status = (
+            {"acknowledged": 201, "rejected": 422, "unknown": 202}[outcome]
+            if updated.state == outcome
+            else _status_for_existing(updated)
+        )
         return SubmitResult(
             submission=submission_out(updated),
             status_code=status,
@@ -376,7 +408,7 @@ class LiveOrderService:
             broker_ms=(t_reply - t_send) / 1e6,
         )
 
-    async def _require_fresh_quote(self, order: LimitOrderIn, now: datetime) -> None:
+    async def _require_fresh_quote(self, order: LimitOrderIn) -> None:
         if not self._allowed(order.instrument_id):
             raise _error(403, "RISK_BLOCKED", "That instrument is not enabled for live orders.")
         try:
@@ -385,7 +417,7 @@ class LiveOrderService:
             raise _error(
                 403, "RISK_BLOCKED", "No current quote, so the order was not sent."
             ) from None
-        age = (now - quote.as_of).total_seconds()
+        age = (self._clock() - quote.as_of).total_seconds()
         if age > self._settings.live_quote_max_age_seconds:
             raise _error(403, "RISK_BLOCKED", "The quote is stale, so the order was not sent.")
 
@@ -398,6 +430,9 @@ class LiveOrderService:
         now: datetime,
     ) -> None:
         settings = self._settings
+        await self._lock_account(db, user_id)
+        if await db.get(LiveSubmission, row.id) is not None:
+            raise _AlreadyReserved
         kill = await db.get(LiveKillSwitch, user_id)
         if kill is not None and kill.engaged:
             raise _error(403, "LIVE_KILL_SWITCH_ENGAGED", "The live kill switch is engaged.")
@@ -445,7 +480,12 @@ class LiveOrderService:
         await db.flush()
 
     async def _record_outcome(
-        self, key: uuid.UUID, outcome: str, broker_order_id: str | None
+        self,
+        key: uuid.UUID,
+        outcome: str,
+        broker_order_id: str | None,
+        *,
+        code: str = "BROKER_REJECTED",
     ) -> LiveSubmission:
         now = self._clock()
         values: dict[str, object] = {"state": outcome, "updated_at": now}
@@ -453,11 +493,14 @@ class LiveOrderService:
             values["broker_order_id"] = broker_order_id
             values["filled_quantity"] = 0
         if outcome == "rejected":
-            values["rejection_code"] = "BROKER_REJECTED"
+            values["rejection_code"] = code
+        # A definitive rejection may also settle a row a lookup already marked
+        # unknown; it never overwrites an acknowledgement.
+        expect = ("pending", "unknown") if outcome == "rejected" else ("pending",)
         async with self._sessions() as db, db.begin():
             await db.execute(
                 update(LiveSubmission)
-                .where(LiveSubmission.id == key, LiveSubmission.state == "pending")
+                .where(LiveSubmission.id == key, LiveSubmission.state.in_(expect))
                 .values(**values)
             )
             return (
@@ -555,6 +598,16 @@ class LiveOrderService:
         exchange: object | None = None,
     ) -> LiveSubmission:
         values: dict[str, object] = {"state": state, "updated_at": now}
+        conditions = [LiveSubmission.id == row.id, LiveSubmission.state.in_(expect)]
+        if expect == ("acknowledged",):
+            # Compare-and-swap on the snapshot this refresh started from, so an
+            # older exchange reading cannot overwrite a newer one.
+            conditions.append(
+                LiveSubmission.exchange_status.is_(None)
+                if row.exchange_status is None
+                else LiveSubmission.exchange_status == row.exchange_status
+            )
+            conditions.append(LiveSubmission.filled_quantity == row.filled_quantity)
         if broker_order_id is not None:
             values["broker_order_id"] = broker_order_id
         if exchange is not None:
@@ -563,11 +616,7 @@ class LiveOrderService:
             values["average_price_paise"] = exchange.average_price_paise  # type: ignore[attr-defined]
             values["exchange_updated_at"] = exchange.updated_at  # type: ignore[attr-defined]
         async with self._sessions() as db, db.begin():
-            await db.execute(
-                update(LiveSubmission)
-                .where(LiveSubmission.id == row.id, LiveSubmission.state.in_(expect))
-                .values(**values)
-            )
+            await db.execute(update(LiveSubmission).where(*conditions).values(**values))
             return (
                 await db.execute(select(LiveSubmission).where(LiveSubmission.id == row.id))
             ).scalar_one()
@@ -581,12 +630,17 @@ class LiveOrderService:
         row = await self._reconcile(row)
         if row.state != "acknowledged" or row.exchange_status in TERMINAL_STATUSES:
             raise _error(409, "ORDER_NOT_OPEN", "Only an open order can be cancelled.")
-        if row.cancel_state == "requested":
+        now = self._clock()
+        stale_before = now - timedelta(seconds=CANCEL_CLAIM_GRACE_SECONDS)
+        if (
+            row.cancel_state == "requested"
+            and row.cancel_requested_at is not None
+            and row.cancel_requested_at > stale_before
+        ):
             return submission_out(row)
         if row.broker_order_id is None:
             raise _error(409, "ORDER_NOT_OPEN", "Only an open order can be cancelled.")
 
-        now = self._clock()
         async with self._sessions() as db, db.begin():
             claimed = await db.execute(
                 update(LiveSubmission)
@@ -594,9 +648,13 @@ class LiveOrderService:
                     LiveSubmission.id == key,
                     LiveSubmission.state == "acknowledged",
                     LiveSubmission.cancel_state.is_(None)
-                    | (LiveSubmission.cancel_state == "unknown"),
+                    | (LiveSubmission.cancel_state == "unknown")
+                    | (
+                        (LiveSubmission.cancel_state == "requested")
+                        & (LiveSubmission.cancel_requested_at <= stale_before)
+                    ),
                 )
-                .values(cancel_state="requested", updated_at=now)
+                .values(cancel_state="requested", cancel_requested_at=now, updated_at=now)
                 .returning(LiveSubmission.id)
             )
             if claimed.first() is None:  # another request already sent it
@@ -625,6 +683,11 @@ class LiveOrderService:
         except Exception:
             logger.exception("live_order_cancel_failed", client_order_id=str(key))
             cancel_state = "unknown"
+        except BaseException:
+            # Interrupted (for example the request was cancelled): free the
+            # claim so a later cancel can retry, then let the interruption go on.
+            await asyncio.shield(self._set_cancel_state(key, "unknown"))
+            raise
 
         async with self._sessions() as db, db.begin():
             await db.execute(
@@ -634,6 +697,14 @@ class LiveOrderService:
             )
         refreshed = await self._refresh_after_cancel(key)
         return submission_out(refreshed)
+
+    async def _set_cancel_state(self, key: uuid.UUID, cancel_state: str | None) -> None:
+        async with self._sessions() as db, db.begin():
+            await db.execute(
+                update(LiveSubmission)
+                .where(LiveSubmission.id == key)
+                .values(cancel_state=cancel_state, updated_at=self._clock())
+            )
 
     async def _refresh_after_cancel(self, key: uuid.UUID) -> LiveSubmission:
         async with self._sessions() as db:

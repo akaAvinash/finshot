@@ -169,14 +169,14 @@ def create_app(
             settings=settings, session_factory=app.state.session_factory, clock=clock
         )
         workers: list[asyncio.Task[None]] = []
-        app.state.live_orders = None
-        if settings.live_orders_enabled:
-            app.state.live_orders = LiveOrderService(
-                settings=settings,
-                session_factory=app.state.session_factory,
-                broker=live_broker or _build_live_broker(settings, clock),
-                clock=clock,
-            )
+        # Always built so lookups and the kill switch keep working with the flag
+        # off; the service itself refuses new submissions, arming and cancels.
+        app.state.live_orders = LiveOrderService(
+            settings=settings,
+            session_factory=app.state.session_factory,
+            broker=live_broker or _build_live_broker(settings, clock),
+            clock=clock,
+        )
         app.state.market_stream = None
         if settings.market_stream_enabled:
             app.state.market_stream = MarketStreamHub(

@@ -36,6 +36,7 @@ def upgrade() -> None:
         sa.Column("rejection_code", sa.String(length=32), nullable=True),
         sa.Column("exchange_status", sa.String(length=12), nullable=True),
         sa.Column("cancel_state", sa.String(length=12), nullable=True),
+        sa.Column("cancel_requested_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("filled_quantity", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("average_price_paise", sa.Integer(), nullable=True),
         sa.Column("exchange_updated_at", sa.DateTime(timezone=True), nullable=True),

@@ -106,6 +106,7 @@ async def submit_live_order(
     body: LimitOrderIn,
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
 ) -> SubmissionOut:
+    service.require_enabled()
     result = await service.submit(session.user_id, _key(idempotency_key), body)
     response.status_code = result.status_code
     if result.app_ms is not None and result.broker_ms is not None:
@@ -139,6 +140,7 @@ async def cancel_live_order(
     service: Service,
     client_order_id: Annotated[str, Path(alias="clientOrderId")],
 ) -> SubmissionOut:
+    service.require_enabled()
     return await service.cancel(session.user_id, _key(client_order_id))
 
 
@@ -161,6 +163,7 @@ async def get_arming(session: Viewer, service: Service) -> ArmingOut:
     response_model_exclude_none=True,
 )
 async def arm(session: SteppedUp, service: Service, body: ArmRequestIn) -> ArmingOut:
+    service.require_enabled()
     return await service.arm(
         session.user_id,
         instrument_id=body.instrument_id,

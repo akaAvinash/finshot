@@ -76,6 +76,7 @@ class LiveSubmission(Base):
     rejection_code: Mapped[str | None] = mapped_column(String(32))
     exchange_status: Mapped[str | None] = mapped_column(String(12))
     cancel_state: Mapped[str | None] = mapped_column(String(12))
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     filled_quantity: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     average_price_paise: Mapped[int | None] = mapped_column(Integer)
     exchange_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

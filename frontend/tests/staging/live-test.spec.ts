@@ -18,6 +18,7 @@ class LiveTestPage {
   releaseButton() { return this.page.getByRole("button", { name: "Release kill switch" }); }
   dismissProbeButton() { return this.page.getByRole("button", { name: "Dismiss missing probe" }); }
   refreshProbeButton() { return this.page.getByRole("button", { name: "Refresh probe" }); }
+  quantityInput() { return this.page.getByRole("spinbutton", { name: "Quantity" }); }
   status(section: string) { return this.page.getByRole("region", { name: section }).getByRole("status"); }
   alerts() { return this.page.getByRole("main").getByRole("alert"); }
 
@@ -125,6 +126,47 @@ test("verifies step-up, arms, handles a rejected price and reports server timing
   await expect(page.getByText("2026-11-30T10:00:00+05:30")).toBeVisible();
   await expect(page.getByText("Realized P&L before charges ₹-0.04")).toBeVisible();
   expect(await (await request.get(`${fixture}/live/starts`)).json()).toEqual({ starts: 1, postAttempts: 2 });
+});
+
+test("validates probe quantity, previews rupees and sends the chosen MIS quantity", async ({ page, request }) => {
+  expect((await request.post(`${fixture}/live/ready`)).status()).toBe(204);
+  await signInStaging(page, "/login", ownerPhone);
+  const live = new LiveTestPage(page);
+  await live.open();
+  await expect(live.quantityInput()).toHaveValue("1");
+  await expect(live.quantityInput()).toHaveAttribute("min", "1");
+  await expect(live.quantityInput()).toHaveAttribute("max", "5");
+  await live.setMaxPrice("10100");
+  await expect(page.getByText("= ₹101.00 per share", { exact: true })).toBeVisible();
+  await live.verify();
+  await live.arm();
+  await live.setMaxPrice("25000");
+
+  for (const invalid of ["", "0", "6", "1.5"]) {
+    await live.quantityInput().fill(invalid);
+    await expect(live.startButton()).toBeDisabled();
+    await expect(live.quantityInput()).toHaveAttribute("aria-invalid", "true");
+  }
+  expect(await (await request.get(`${fixture}/live/starts`)).json()).toEqual({ starts: 0, postAttempts: 0 });
+
+  const probePath = `${api}/latency-probes`;
+  await page.route(`**${probePath}`, (route) => route.fulfill({
+    status: 403, json: { code: "LIVE_LIMIT_EXCEEDED" },
+  }), { times: 1 });
+  await live.quantityInput().fill("5");
+  await live.startButton().click();
+  await expect(live.alerts()).toHaveText("The probe exceeds the configured live order limits.");
+  await expect(live.quantityInput()).toHaveValue("5");
+  await expect(page).toHaveURL(/\/live-test$/);
+
+  const [started] = await Promise.all([
+    page.waitForResponse((response) => response.url().endsWith(probePath) && response.request().method() === "POST"),
+    live.startButton().click(),
+  ]);
+  expect(started.status()).toBe(202);
+  expect(started.request().postDataJSON()).toMatchObject({ maxBuyPricePaise: 25000, quantity: 5, product: "MIS", holdSeconds: 300 });
+  expect(await started.json()).toMatchObject({ quantity: 5 });
+  await expect(page).toHaveURL(probeUrl);
 });
 
 test("engages with stale switch state and requires verification to release", async ({ page, request }) => {

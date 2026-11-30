@@ -9,7 +9,11 @@ import {
   armLiveInstrument, disarmLiveInstrument, getLiveKillSwitch, getLiveProbe, setLiveKillSwitch, startLiveProbe,
 } from "@/lib/api/live-orders-client";
 import { isActiveProbe, liveInstrumentPattern, type LiveArming, type LiveKillSwitch, type LiveProbe } from "@/lib/api/live-orders";
+import { formatInr } from "@/lib/format";
 import { LiveProbeResult } from "./live-probe-result";
+
+const minProbeQuantity = 1;
+const maxProbeQuantity = 5;
 
 type Props = {
   initialArming: LiveArming | null;
@@ -20,6 +24,7 @@ type Props = {
 function messageFor(error: unknown, fallback: string) {
   if (!(error instanceof AuthError)) return fallback;
   if (error.code === "STEP_UP_REQUIRED") return "Verify a current authenticator code to continue.";
+  if (error.code === "LIVE_LIMIT_EXCEEDED") return error.detail || "The probe exceeds the configured live order limits.";
   if (error.status === 429 && !error.detail) return authRetryMessage(error);
   return error.detail ?? fallback;
 }
@@ -50,6 +55,7 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbe }: Pro
   const [entriesUnavailable, setEntriesUnavailable] = useState(false);
   const [instrument, setInstrument] = useState(initialArming?.armed ? initialArming.instrumentId : "");
   const [maxPrice, setMaxPrice] = useState("");
+  const [quantityInput, setQuantityInput] = useState(String(minProbeQuantity));
   const probeId = trackedProbe?.id;
   const pendingStart = trackedProbe?.pendingStart === true;
 
@@ -165,9 +171,12 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbe }: Pro
     isActiveProbe(probe) || switchCheckedForProbe !== probe.probeId);
   const instrumentId = instrument.trim().toUpperCase();
   const maxBuyPricePaise = /^[0-9]+$/.test(maxPrice) ? Number(maxPrice) : 0;
+  const validPrice = Number.isSafeInteger(maxBuyPricePaise) && maxBuyPricePaise > 0;
+  const quantity = Number(quantityInput);
+  const validQuantity = Number.isInteger(quantity) && quantity >= minProbeQuantity && quantity <= maxProbeQuantity;
   const canArm = !!stepUpUntil && !killSwitch.engaged && !entriesUnavailable && !probePending && !busy && !killBusy;
   const canStart = canArm && !!armed && armed.instrumentId === instrumentId && armed.ordersRemaining >= 2 &&
-    Number.isSafeInteger(maxBuyPricePaise) && maxBuyPricePaise > 0;
+    validPrice && validQuantity;
 
   async function start() {
     if (!canStart || !armed) return;
@@ -175,7 +184,7 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbe }: Pro
     const previousId = probeId;
     showProbeInUrl(id, true);
     try {
-      const result = await startLiveProbe(armed.instrumentId, maxBuyPricePaise, id);
+      const result = await startLiveProbe({ instrumentId: armed.instrumentId, maxBuyPricePaise, quantity }, id);
       if (result.probeId !== id) throw new AuthError(502);
       showProbeInUrl(id);
       setProbe(result);
@@ -265,10 +274,23 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbe }: Pro
           event.preventDefault();
           void run(start, "Could not start the probe.");
         }}>
-          <div className="space-y-1">
+          <div className="grid gap-1">
+            <Label htmlFor="live-quantity">Quantity</Label>
+            <Input id="live-quantity" type="number" min={minProbeQuantity} max={maxProbeQuantity} step={1}
+              value={quantityInput} onChange={(event) => setQuantityInput(event.target.value)} inputMode="numeric"
+              aria-invalid={!validQuantity} aria-describedby="live-quantity-range" required className="w-24" />
+            <span id="live-quantity-range" className="sr-only">Enter a whole number from {minProbeQuantity} to {maxProbeQuantity}.</span>
+          </div>
+          <div className="grid gap-1">
             <Label htmlFor="live-max-price">Maximum buy price (paise)</Label>
-            <Input id="live-max-price" value={maxPrice} onChange={(event) => setMaxPrice(event.target.value)}
-              inputMode="numeric" pattern="[0-9]+" required />
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <Input id="live-max-price" value={maxPrice} onChange={(event) => setMaxPrice(event.target.value)}
+                inputMode="numeric" pattern="[0-9]+" aria-describedby={validPrice ? "live-max-price-rupees" : undefined}
+                required className="w-36" />
+              {validPrice && <span id="live-max-price-rupees" className="text-sm font-medium tabular-nums">
+                = {formatInr(maxBuyPricePaise / 100)} per share
+              </span>}
+            </div>
           </div>
           <Button type="submit" disabled={!canStart}>Start live probe</Button>
         </form>

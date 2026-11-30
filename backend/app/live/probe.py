@@ -175,6 +175,23 @@ class LiveProbeService:
             if exc.code != "IDEMPOTENCY_CONFLICT":
                 await self._refuse(key)
             raise
+        except Exception:
+            # A non-API failure (for example while recording the broker outcome) can
+            # leave a committed buy that may have been sent. Supervise it rather than
+            # leave an open position with no exit; never submit a second buy.
+            async with self._sessions() as db:
+                buy_state = (
+                    await db.execute(
+                        select(LiveSubmission.state).where(
+                            LiveSubmission.id == buy_key, LiveSubmission.probe_id == key
+                        )
+                    )
+                ).scalar_one_or_none()
+            if buy_state is None:
+                raise
+            logger.exception("live_probe_submit_failed_after_reservation", probe_id=str(key))
+            self._supervise(user_id, key, t0, {}, order, buy_state)
+            return ProbeStart(await self._read(key), 202)
         if result.marks is None:
             # A concurrent start with this key created the probe and owns its run.
             async with self._sessions() as db:
@@ -193,12 +210,21 @@ class LiveProbeService:
                 await self._save(key, marks=marks)
             except Exception:  # timings are optional; the exit must still be supervised
                 logger.exception("live_probe_marks_save_failed", probe_id=str(key))
-        task = asyncio.create_task(
-            self._run(user_id, key, t0, marks, order, result.submission.state)
-        )
+        self._supervise(user_id, key, t0, marks, order, result.submission.state)
+        return ProbeStart(await self._read(key), 202)
+
+    def _supervise(
+        self,
+        user_id: uuid.UUID,
+        key: uuid.UUID,
+        t0: int,
+        marks: dict[str, int],
+        order: LimitOrderIn,
+        buy_state: str,
+    ) -> None:
+        task = asyncio.create_task(self._run(user_id, key, t0, marks, order, buy_state))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
-        return ProbeStart(await self._read(key), 202)
 
     async def _refuse(self, probe_id: uuid.UUID) -> None:
         """End a probe whose own buy was recorded as rejected at dispatch (never

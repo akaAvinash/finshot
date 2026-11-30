@@ -728,6 +728,27 @@ async def _retry_recovery(probes: Any) -> None:
     probes.retry_recovery()
 
 
+def test_an_outcome_write_failure_after_the_buy_still_supervises_the_exit(
+    live: Callable[..., LiveSetup],  # noqa: F811
+) -> None:
+    browser, broker, client = setup(live)
+    orders = client.app.state.live_orders
+    real = orders._record_outcome
+    failed: list[int] = []
+
+    async def flaky(*args: Any, **kw: Any) -> Any:
+        if not failed:
+            failed.append(1)
+            raise RuntimeError("database unavailable")
+        return await real(*args, **kw)
+
+    orders._record_outcome = flaky
+    done = run(browser)
+    assert failed
+    assert done["state"] == "completed"
+    assert broker.place_calls == 2  # one buy and one sell, never a second buy
+
+
 def test_a_marks_write_failure_after_the_buy_still_supervises_the_exit(
     live: Callable[..., LiveSetup],  # noqa: F811
 ) -> None:

@@ -14,7 +14,7 @@ import { LiveProbeResult } from "./live-probe-result";
 type Props = {
   initialArming: LiveArming | null;
   initialKillSwitch: LiveKillSwitch;
-  initialProbeId?: string;
+  initialProbe?: { id: string; pendingStart: boolean };
 };
 
 function messageFor(error: unknown, fallback: string) {
@@ -24,21 +24,23 @@ function messageFor(error: unknown, fallback: string) {
   return error.detail ?? fallback;
 }
 
-function showProbeInUrl(probeId?: string) {
+function showProbeInUrl(probeId?: string, pendingStart = false) {
   const url = new URL(window.location.href);
   if (probeId) url.searchParams.set("probe", probeId);
   else url.searchParams.delete("probe");
-  window.history.replaceState(null, "", url);
+  if (pendingStart) url.searchParams.set("pendingStart", "1");
+  else url.searchParams.delete("pendingStart");
+  if (url.href !== window.location.href) window.history.replaceState(null, "", url);
 }
 
-export function LiveTest({ initialArming, initialKillSwitch, initialProbeId }: Props) {
+export function LiveTest({ initialArming, initialKillSwitch, initialProbe }: Props) {
   const [arming, setArming] = useState(initialArming);
   const [killSwitch, setKillSwitch] = useState(initialKillSwitch);
-  const [probeId, setProbeId] = useState(initialProbeId);
+  const [trackedProbe, setTrackedProbe] = useState(initialProbe);
   const [probe, setProbe] = useState<LiveProbe>();
   const [switchCheckedForProbe, setSwitchCheckedForProbe] = useState<string>();
   const [pollAttempt, setPollAttempt] = useState(0);
-  const [lookupError, setLookupError] = useState("");
+  const [lookupError, setLookupError] = useState<{ message: string; missing: boolean }>();
   const [killError, setKillError] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -48,6 +50,8 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbeId }: P
   const [entriesUnavailable, setEntriesUnavailable] = useState(false);
   const [instrument, setInstrument] = useState(initialArming?.armed ? initialArming.instrumentId : "");
   const [maxPrice, setMaxPrice] = useState("");
+  const probeId = trackedProbe?.id;
+  const pendingStart = trackedProbe?.pendingStart === true;
 
   useEffect(() => {
     if (!stepUpUntil) return;
@@ -65,6 +69,7 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbeId }: P
     if (!probeId) return;
     const controller = new AbortController();
     let timer: number | undefined;
+    let confirmingStart = pendingStart;
 
     async function poll(id: string) {
       let checkingKillSwitch = false;
@@ -72,8 +77,12 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbeId }: P
         const result = await getLiveProbe(id, controller.signal);
         if (result.probeId !== id.toLowerCase()) throw new AuthError(502);
         if (controller.signal.aborted) return;
+        if (confirmingStart) {
+          showProbeInUrl(id);
+          confirmingStart = false;
+        }
         setProbe(result);
-        setLookupError("");
+        setLookupError(undefined);
         if (!isActiveProbe(result)) {
           checkingKillSwitch = true;
           const latestKill = await getLiveKillSwitch(controller.signal);
@@ -85,10 +94,15 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbeId }: P
         }
       } catch (cause) {
         if (controller.signal.aborted) return;
-        const missing = !checkingKillSwitch && cause instanceof AuthError && cause.status === 404;
-        setLookupError(checkingKillSwitch ? "Could not refresh the kill switch after the probe ended." : missing
-          ? "No probe was found for this ID. Refresh the lookup to check again."
-          : messageFor(cause, "Could not refresh live status. Checking again shortly."));
+        const missing = !checkingKillSwitch && cause instanceof AuthError && cause.status === 404 && cause.code === "NOT_FOUND";
+        let message = messageFor(cause, "Could not refresh live status. Checking again shortly.");
+        if (checkingKillSwitch) message = "Could not refresh the kill switch after the probe ended.";
+        if (missing) {
+          message = confirmingStart
+            ? "The probe start is unconfirmed. Refresh the lookup to check again."
+            : "No probe was found for this ID.";
+        }
+        setLookupError({ message, missing });
         if (cause instanceof AuthError && [401, 403, 404].includes(cause.status)) return;
       }
       timer = window.setTimeout(() => void poll(id), 2000);
@@ -99,7 +113,7 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbeId }: P
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [probeId, pollAttempt]);
+  }, [probeId, pendingStart, pollAttempt]);
 
   async function run(action: () => Promise<void>, fallback: string) {
     setBusy(true);
@@ -124,9 +138,10 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbeId }: P
     setKillBusy(true);
     setKillError("");
     try {
-      let result: LiveKillSwitch;
+      const current = engaged && killSwitch.engaged ? await getLiveKillSwitch() : killSwitch;
+      let result = current;
       try {
-        result = await setLiveKillSwitch(engaged, killSwitch.revision);
+        if (!engaged || !current.engaged) result = await setLiveKillSwitch(engaged, current.revision);
       } catch (cause) {
         if (!(cause instanceof AuthError) || cause.code !== "REVISION_CONFLICT") throw cause;
         const latest = await getLiveKillSwitch();
@@ -145,6 +160,7 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbeId }: P
   }
 
   const armed = arming?.armed && !killSwitch.engaged ? arming : undefined;
+  const canDismissMissingProbe = lookupError?.missing && !pendingStart && !probe;
   const probePending = !!probeId && (probe?.probeId !== probeId.toLowerCase() ||
     isActiveProbe(probe) || switchCheckedForProbe !== probe.probeId);
   const instrumentId = instrument.trim().toUpperCase();
@@ -157,19 +173,20 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbeId }: P
     if (!canStart || !armed) return;
     const id = crypto.randomUUID();
     const previousId = probeId;
-    showProbeInUrl(id);
+    showProbeInUrl(id, true);
     try {
       const result = await startLiveProbe(armed.instrumentId, maxBuyPricePaise, id);
       if (result.probeId !== id) throw new AuthError(502);
+      showProbeInUrl(id);
       setProbe(result);
-      setProbeId(id);
+      setTrackedProbe({ id, pendingStart: false });
       setArming({ armed: false });
     } catch (cause) {
       if (!(cause instanceof AuthError) ||
           (cause.status >= 500 && cause.code !== "LIVE_ORDERS_UNAVAILABLE") || cause.code === "IDEMPOTENCY_CONFLICT") {
         setProbe(undefined);
-        setLookupError("");
-        setProbeId(id);
+        setLookupError(undefined);
+        setTrackedProbe({ id, pendingStart: true });
         setArming({ armed: false });
         return;
       }
@@ -187,7 +204,7 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbeId }: P
           {killSwitch.reason && ` · ${killSwitch.reason}`}
         </p>
         <p className="text-sm text-muted-foreground">Engaging disarms live orders. The server can still send a pending probe exit.</p>
-        <Button className="bg-negative text-white hover:bg-negative/85" disabled={killSwitch.engaged || killBusy}
+        <Button className="bg-negative text-white hover:bg-negative/85" disabled={killBusy}
           onClick={() => void updateKillSwitch(true)}>Engage kill switch</Button>
         {killSwitch.engaged && (
           <Button variant="outline" className="ml-2" disabled={!stepUpUntil || killBusy}
@@ -258,11 +275,26 @@ export function LiveTest({ initialArming, initialKillSwitch, initialProbeId }: P
         {probeId && (
           <div className="space-y-2 border-t border-border pt-3">
             <p className="break-all text-sm text-muted-foreground">Probe {probeId}</p>
-            {probe ? <LiveProbeResult probe={probe} /> : <p role="status" className="text-sm">Checking probe status…</p>}
-            {lookupError && <>
-              <p role="alert" className="text-sm text-negative">{lookupError}</p>
-              <Button variant="outline" size="sm" onClick={() => setPollAttempt((attempt) => attempt + 1)}>Refresh probe</Button>
-            </>}
+            {probe && <LiveProbeResult probe={probe} />}
+            {!probe && !lookupError && <p role="status" className="text-sm">Checking probe status…</p>}
+            {lookupError && (
+              <>
+                <p role="alert" className="text-sm text-negative">{lookupError.message}</p>
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="outline" size="sm" onClick={() => {
+                    setLookupError(undefined);
+                    setPollAttempt((attempt) => attempt + 1);
+                  }}>Refresh probe</Button>
+                  {canDismissMissingProbe && (
+                    <Button variant="ghost" size="sm" onClick={() => {
+                      showProbeInUrl();
+                      setTrackedProbe(undefined);
+                      setLookupError(undefined);
+                    }}>Dismiss missing probe</Button>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
       </Card>

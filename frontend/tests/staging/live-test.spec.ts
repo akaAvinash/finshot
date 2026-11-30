@@ -10,12 +10,14 @@ const probeUrl = /\/live-test\?probe=[0-9a-f-]{36}$/;
 class LiveTestPage {
   constructor(private readonly page: Page) {}
 
-  open() { return this.page.goto("/live-test"); }
+  open(probeId?: string) { return this.page.goto(probeId ? `/live-test?probe=${encodeURIComponent(probeId)}` : "/live-test"); }
   heading() { return this.page.getByRole("heading", { name: "Live order test" }); }
   startButton() { return this.page.getByRole("button", { name: "Start live probe" }); }
   armButton() { return this.page.getByRole("button", { name: "Arm instrument" }); }
   killButton() { return this.page.getByRole("button", { name: "Engage kill switch" }); }
   releaseButton() { return this.page.getByRole("button", { name: "Release kill switch" }); }
+  dismissProbeButton() { return this.page.getByRole("button", { name: "Dismiss missing probe" }); }
+  refreshProbeButton() { return this.page.getByRole("button", { name: "Refresh probe" }); }
   status(section: string) { return this.page.getByRole("region", { name: section }).getByRole("status"); }
   alerts() { return this.page.getByRole("main").getByRole("alert"); }
 
@@ -24,8 +26,10 @@ class LiveTestPage {
     await this.page.getByRole("button", { name: "Verify code" }).click();
   }
 
+  selectInstrument() { return this.page.getByLabel("NSE instrument ID").fill("nse:m&m"); }
+
   async arm() {
-    await this.page.getByLabel("NSE instrument ID").fill("nse:m&m");
+    await this.selectInstrument();
     await this.armButton().click();
     await expect(this.status("Arming")).toContainText("NSE:M&M · 2 orders remaining");
   }
@@ -111,6 +115,7 @@ test("verifies step-up, arms, handles a rejected price and reports server timing
 
   await expect(page).toHaveURL(probeUrl);
   await expect(live.status("Latency probe")).toHaveText("Holding · NSE:M&M");
+  await expect(live.dismissProbeButton()).toHaveCount(0);
   await expect(page.getByText("0 µs", { exact: true })).toBeVisible();
   await expect(page.getByText("No", { exact: true })).toBeVisible();
   await live.killButton().click();
@@ -122,7 +127,7 @@ test("verifies step-up, arms, handles a rejected price and reports server timing
   expect(await (await request.get(`${fixture}/live/starts`)).json()).toEqual({ starts: 1, postAttempts: 2 });
 });
 
-test("engages with expired step-up and a stale revision, then requires verification to release", async ({ page, request }) => {
+test("engages with stale switch state and requires verification to release", async ({ page, request }) => {
   expect((await request.post(`${fixture}/live/ready`)).status()).toBe(204);
   await signInStaging(page, "/login", ownerPhone);
   const live = new LiveTestPage(page);
@@ -139,12 +144,49 @@ test("engages with expired step-up and a stale revision, then requires verificat
   await expect(live.status("Arming")).toHaveText("Disarmed");
   await expect(live.releaseButton()).toBeDisabled();
   await live.verify();
+  await expect(live.releaseButton()).toBeEnabled();
+
+  const { csrfToken } = await (await page.request.get("/api/v1/auth/csrf")).json();
+  const { revision } = await (await page.request.get(`${api}/kill-switch`)).json();
+  const externalRelease = await page.request.put(`${api}/kill-switch`, {
+    headers: { Origin: origin, "X-CSRF-Token": csrfToken },
+    data: { engaged: false, revision },
+  });
+  expect(externalRelease.status()).toBe(200);
+  await expect(live.status("Live kill switch")).toHaveText("Engaged by owner");
+  const [reengaged] = await Promise.all([
+    page.waitForResponse((response) => response.url().endsWith(`${api}/kill-switch`) && response.request().method() === "PUT"),
+    live.killButton().click(),
+  ]);
+  expect(reengaged.ok()).toBe(true);
+  expect(await reengaged.json()).toMatchObject({ engaged: true, revision: revision + 2 });
+
   await live.releaseButton().click();
   await expect(live.status("Live kill switch")).toHaveText("Released");
   await expect(live.status("Arming")).toHaveText("Disarmed");
 });
 
-test("recovers a persisted probe after an ambiguous POST and reloads it by ID", async ({ page, request }) => {
+test("dismisses a missing probe link and re-enables arming without posting a probe", async ({ page, request }) => {
+  expect((await request.post(`${fixture}/live/ready`)).status()).toBe(204);
+  await signInStaging(page, "/login", ownerPhone);
+  const live = new LiveTestPage(page);
+  await live.open("550e8400-e29b-41d4-a716-446655440000");
+  await expect(live.alerts()).toHaveText("No probe was found for this ID.");
+  await live.verify();
+  await expect(live.status("Authenticator verification")).toHaveText("Authenticator verified.");
+  await live.selectInstrument();
+  await expect(live.armButton()).toBeDisabled();
+  await live.refreshProbeButton().click();
+  await expect(live.alerts()).toHaveText("No probe was found for this ID.");
+  await live.dismissProbeButton().click();
+  await expect(page).toHaveURL(/\/live-test$/);
+  await expect(live.alerts()).toHaveCount(0);
+  await expect(live.armButton()).toBeEnabled();
+  await live.arm();
+  expect(await (await request.get(`${fixture}/live/starts`)).json()).toEqual({ starts: 0, postAttempts: 0 });
+});
+
+test("keeps an ambiguous start locked through a missing lookup and reload, then recovers it by ID", async ({ page, request }) => {
   expect((await request.post(`${fixture}/live/response-lost`)).status()).toBe(204);
   await signInStaging(page, "/login", ownerPhone);
   const live = new LiveTestPage(page);
@@ -152,7 +194,18 @@ test("recovers a persisted probe after an ambiguous POST and reloads it by ID", 
   await live.verify();
   await live.arm();
   await live.setMaxPrice("25000");
+  const lookupPath = `**${api}/latency-probes/*`;
+  await page.route(lookupPath, (route) => route.fulfill({ status: 404, json: { code: "NOT_FOUND" } }));
   await live.startButton().click();
+  await expect(live.alerts()).toHaveText("The probe start is unconfirmed. Refresh the lookup to check again.");
+  await expect(live.dismissProbeButton()).toHaveCount(0);
+  await expect(live.armButton()).toBeDisabled();
+  await expect(page).toHaveURL(/\/live-test\?probe=[0-9a-f-]{36}&pendingStart=1$/);
+  await page.reload();
+  await expect(live.alerts()).toHaveText("The probe start is unconfirmed. Refresh the lookup to check again.");
+  await expect(live.dismissProbeButton()).toHaveCount(0);
+  await page.unroute(lookupPath);
+  await live.refreshProbeButton().click();
   await expect(live.status("Latency probe")).toHaveText("Holding · NSE:M&M");
   await expect(page).toHaveURL(probeUrl);
   await page.reload();
@@ -196,9 +249,12 @@ test("restricts proxy methods, validates CSRF and idempotency, and forwards body
     if (allow) expect(result.headers().allow).toBe(allow);
   }
   expect((await client.get(`${api}/arming?unsupported=true`)).status()).toBe(400);
-  const missingKey = await client.post(`${api}/latency-probes`, { headers, data: {} });
-  expect(missingKey.status()).toBe(400);
-  expect(await missingKey.json()).toMatchObject({ code: "INVALID_REQUEST" });
+  for (const invalidKeyHeaders of [headers, { ...headers, "Idempotency-Key": "not-a-uuid" }]) {
+    const result = await client.post(`${api}/latency-probes`, { headers: invalidKeyHeaders, data: {} });
+    expect(result.status()).toBe(400);
+    expect(await result.json()).toMatchObject({ code: "INVALID_REQUEST" });
+  }
+  expect(await (await request.get(`${fixture}/live/starts`)).json()).toEqual({ starts: 0, postAttempts: 0 });
   const disarmWithoutCsrf = await client.delete(`${api}/arming`, { headers: { Origin: origin } });
   expect(await disarmWithoutCsrf.json()).toMatchObject({ code: "CSRF_FAILED" });
   const wrongOrigin = await client.delete(`${api}/arming`, { headers: { ...headers, Origin: "https://example.com" } });

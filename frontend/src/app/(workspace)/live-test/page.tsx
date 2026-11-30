@@ -31,7 +31,9 @@ async function readLiveControls(upstream: string, cookie: string) {
   }
 }
 
-export default async function LiveTestPage({ searchParams }: { searchParams: Promise<{ probe?: string | string[] }> }) {
+type SearchParams = { probe?: string | string[]; pendingStart?: string | string[] };
+
+export default async function LiveTestPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const session = await requireWorkspaceSession();
   const config = readAuthConfig();
   if (session.mode !== "staging" || session.tester || config.mode !== "staging") notFound();
@@ -41,7 +43,7 @@ export default async function LiveTestPage({ searchParams }: { searchParams: Pro
   const controls = await readLiveControls(config.upstream, cookie);
   if (!controls) notFound();
 
-  const { probe } = await searchParams;
+  const { probe, pendingStart } = await searchParams;
   const probeId = typeof probe === "string" && probeIdPattern.test(probe) ? probe : undefined;
 
   return (
@@ -50,7 +52,8 @@ export default async function LiveTestPage({ searchParams }: { searchParams: Pro
         <h1 className="text-2xl font-semibold">Live order test</h1>
         <p className="text-sm text-muted-foreground">Runs a live Zerodha latency probe for one share, intraday (MIS), with a 300-second hold.</p>
       </header>
-      <LiveTest initialArming={controls.arming} initialKillSwitch={controls.killSwitch} initialProbeId={probeId} />
+      <LiveTest initialArming={controls.arming} initialKillSwitch={controls.killSwitch}
+        initialProbe={probeId ? { id: probeId, pendingStart: pendingStart === "1" } : undefined} />
     </div>
   );
 }

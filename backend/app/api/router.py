@@ -10,6 +10,7 @@ from app.api.routes import (
     backtests,
     broker_connections,
     brokers,
+    live_orders,
     market,
     market_stream,
     owner_market,
@@ -33,3 +34,4 @@ api_router.include_router(paper.router)
 api_router.include_router(reports.router)
 api_router.include_router(agents.router)
 api_router.include_router(alerts.router)
+api_router.include_router(live_orders.router)

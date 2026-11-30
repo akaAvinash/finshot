@@ -45,6 +45,9 @@ from app.core.middleware import (
     UnhandledErrorMiddleware,
 )
 from app.db.session import create_engine, create_session_factory
+from app.live.broker import OrderBroker
+from app.live.service import LiveOrderService
+from app.live.simulated import SimulatedBroker
 from app.market.demo import DemoMarketDataProvider
 from app.market.provider import DisabledMarketDataProvider, MarketDataProvider
 from app.market.stream.hub import MarketStreamHub
@@ -68,6 +71,7 @@ def create_app(
     broker_adapter: BrokerAdapter | None = None,
     notification_providers: dict[Channel, NotificationProvider] | None = None,
     market_stream_source: TickSource | None = None,
+    live_broker: OrderBroker | None = None,
 ) -> FastAPI:
     """`otp_provider`, `clock`, `market_provider` and `broker_adapter` are
     injection points for tests. Production wiring picks the OTP provider from
@@ -165,6 +169,14 @@ def create_app(
             settings=settings, session_factory=app.state.session_factory, clock=clock
         )
         workers: list[asyncio.Task[None]] = []
+        app.state.live_orders = None
+        if settings.live_orders_enabled:
+            app.state.live_orders = LiveOrderService(
+                settings=settings,
+                session_factory=app.state.session_factory,
+                broker=live_broker or _build_live_broker(settings, clock),
+                clock=clock,
+            )
         app.state.market_stream = None
         if settings.market_stream_enabled:
             app.state.market_stream = MarketStreamHub(
@@ -327,6 +339,16 @@ def create_app(
     app.add_middleware(RequestContextMiddleware)
 
     return app
+
+
+def _build_live_broker(settings: Settings, clock: Clock) -> OrderBroker:
+    """Only the simulated broker exists today (the settings refuse `kite`).
+    Its quotes are fake: Rs 100.00 bid and Rs 100.05 ask for each instrument
+    allowed for live orders."""
+    broker = SimulatedBroker(clock)
+    for instrument_id in settings.live_allowed_instruments:
+        broker.set_quote(instrument_id, 10_000, 10_005)
+    return broker
 
 
 def _build_stream_source(settings: Settings, clock: Clock) -> TickSource:

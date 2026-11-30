@@ -1,0 +1,532 @@
+"""Live orders against the simulated broker: who may call, the gates and their
+order, idempotency and the dispatch marker, unknown outcomes and reconciliation
+by tag, cancel, arming and the live kill switch."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Callable, Iterator
+from datetime import timedelta
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import Settings
+from app.live.schemas import LimitOrderIn
+from app.live.simulated import SimulatedBroker
+from app.main import create_app
+from tests.conftest import SettingsFactory
+from tests.integration.conftest import DB_URL, REDIS_URL
+from tests.integration.test_broker_connections import open_step_up
+from tests.support import Browser, FakeClock, FixedOtpProvider, db_rows
+
+pytestmark = pytest.mark.integration
+
+SBIN = "NSE:SBIN"
+ORDERS = "/api/v1/live/orders"
+ARMING = "/api/v1/live/arming"
+KILL = "/api/v1/live/kill-switch"
+BID, ASK = 40_000, 40_050  # Rs 400.00 and Rs 400.50
+
+LiveSetup = tuple[Browser, SimulatedBroker, TestClient]
+
+
+@pytest.fixture
+def live(
+    make_app: Callable[..., TestClient],
+    make_settings: SettingsFactory,
+    provider: FixedOtpProvider,
+    clock: FakeClock,
+    db_url: str,
+) -> Iterator[Callable[..., LiveSetup]]:
+    clients: list[TestClient] = []
+
+    def make(**overrides: Any) -> LiveSetup:
+        signer = Browser(make_app())
+        signer.login_ready()
+        owner = db_rows(db_url, "SELECT id FROM users LIMIT 1")[0]["id"]
+        overrides.setdefault("live_orders_enabled", True)
+        overrides.setdefault("live_orders_owner_user_id", owner)
+        overrides.setdefault("live_allowed_instruments", [SBIN])
+        settings: Settings = make_settings(
+            database_url=DB_URL,
+            redis_url=REDIS_URL,
+            otp_resend_cooldown_seconds=0,
+            retention_worker_enabled=False,
+            notify_worker_enabled=False,
+            **overrides,
+        )
+        broker = SimulatedBroker(clock)
+        broker.set_quote(SBIN, BID, ASK)
+        client = TestClient(
+            create_app(settings, otp_provider=provider, clock=clock, live_broker=broker),
+            base_url="https://testserver",
+        )
+        client.__enter__()
+        clients.append(client)
+        browser = Browser(client)
+        browser.jar = signer.jar
+        browser.activate()
+        browser.get_csrf()
+        open_step_up(clock)
+        return browser, broker, client
+
+    yield make
+    for client in reversed(clients):
+        client.__exit__(None, None, None)
+
+
+def code(response: Any) -> str:
+    return str(response.json()["code"])
+
+
+def arm(browser: Browser, *, orders: int = 4, seconds: int = 600, instrument: str = SBIN) -> Any:
+    return browser.send(
+        "PUT",
+        ARMING,
+        headers=browser.headers(),
+        json={"instrumentId": instrument, "durationSeconds": seconds, "maxOrders": orders},
+    )
+
+
+def order(**kw: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "instrumentId": SBIN,
+        "side": "BUY",
+        "quantity": 1,
+        "limitPricePaise": ASK,
+        "product": "MIS",
+        "validity": "IOC",
+    }
+    body.update(kw)
+    return body
+
+
+def submit(browser: Browser, body: dict[str, Any] | None = None, key: str | None = None) -> Any:
+    headers = browser.headers() | {"Idempotency-Key": key or str(uuid.uuid4())}
+    return browser.send("POST", ORDERS, headers=headers, json=body or order())
+
+
+def ready(live: Callable[..., LiveSetup], **kw: Any) -> LiveSetup:
+    setup = live(**kw)
+    assert arm(setup[0]).status_code == 200
+    return setup
+
+
+# ---------------------------------------------------------------------- access
+
+
+def test_disabled_answers_unavailable_after_the_auth_checks(
+    live: Callable[..., LiveSetup], make_app: Callable[..., TestClient]
+) -> None:
+    browser, _, _ = live(live_orders_enabled=False, live_allowed_instruments=[])
+    response = submit(browser)
+    assert (response.status_code, code(response)) == (503, "LIVE_ORDERS_UNAVAILABLE")
+    anon = Browser(make_app())
+    assert anon.get(ARMING).status_code == 401
+
+
+def test_only_the_owner_may_use_live_orders(live: Callable[..., LiveSetup]) -> None:
+    browser, _, _ = live(live_orders_owner_user_id=str(uuid.uuid4()))
+    response = browser.get(ARMING)
+    assert (response.status_code, code(response)) == (403, "LIVE_ORDERS_ACCESS_DENIED")
+    assert code(submit(browser)) == "LIVE_ORDERS_ACCESS_DENIED"
+
+
+def test_responses_are_private(live: Callable[..., LiveSetup]) -> None:
+    browser, _, _ = live()
+    assert browser.get(ARMING).headers["Cache-Control"] == "no-store"
+    assert submit(browser).headers["Cache-Control"] == "no-store"
+
+
+# ------------------------------------------------------------------------ gates
+
+
+def test_an_unarmed_order_never_reaches_the_broker(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = live()
+    response = submit(browser)
+    assert (response.status_code, code(response)) == (403, "LIVE_ORDERS_NOT_ARMED")
+    assert broker.place_calls == 0
+
+
+def test_writes_need_csrf_and_step_up(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = live()
+    bad = browser.send(
+        "POST",
+        ORDERS,
+        headers={"Idempotency-Key": str(uuid.uuid4()), "Origin": "https://testserver"},
+        json=order(),
+    )
+    assert code(bad) == "CSRF_FAILED"
+    db_rows(DB_URL or "", "UPDATE sessions SET step_up_until = NULL")
+    assert code(arm(browser)) == "STEP_UP_REQUIRED"
+    assert code(submit(browser)) == "STEP_UP_REQUIRED"
+    assert broker.place_calls == 0
+
+
+def test_arming_reports_its_state_and_counts_down(
+    live: Callable[..., LiveSetup], clock: FakeClock
+) -> None:
+    browser, _, _ = live()
+    assert browser.get(ARMING).json() == {"armed": False}
+    armed = arm(browser, orders=2, seconds=120).json()
+    assert armed["armed"] and armed["instrumentId"] == SBIN and armed["ordersRemaining"] == 2
+    assert submit(browser).status_code == 201
+    assert browser.get(ARMING).json()["ordersRemaining"] == 1
+    clock.advance(121)
+    assert browser.get(ARMING).json() == {"armed": False}
+    assert code(submit(browser)) == "LIVE_ORDERS_NOT_ARMED"
+
+
+def test_arming_is_one_instrument_and_allowlisted(live: Callable[..., LiveSetup]) -> None:
+    browser, _, _ = live()
+    assert arm(browser, instrument="NSE:INFY").status_code == 404
+    assert arm(browser).status_code == 200
+    other = submit(browser, order(instrumentId="NSE:INFY"))
+    assert (other.status_code, code(other)) == (403, "RISK_BLOCKED")
+
+
+def test_disarm_needs_no_step_up_and_is_idempotent(live: Callable[..., LiveSetup]) -> None:
+    browser, _, _ = ready(live)
+    db_rows(DB_URL or "", "UPDATE sessions SET step_up_until = NULL")
+    for _ in range(2):
+        response = browser.send("DELETE", ARMING, headers=browser.headers())
+        assert (response.status_code, response.json()) == (200, {"armed": False})
+    assert code(submit(browser)) == "STEP_UP_REQUIRED"
+
+
+def test_limits_are_enforced_before_the_broker(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = ready(live)
+    too_many = submit(browser, order(quantity=2))
+    assert (too_many.status_code, code(too_many)) == (403, "LIVE_LIMIT_EXCEEDED")
+    too_dear = submit(browser, order(limitPricePaise=60_000))
+    assert code(too_dear) == "LIVE_LIMIT_EXCEEDED"
+    off_tick = submit(browser, order(limitPricePaise=ASK - 1))
+    assert (off_tick.status_code, code(off_tick)) == (400, "INVALID_REQUEST")
+    assert broker.place_calls == 0
+    assert browser.get(ARMING).json()["ordersRemaining"] == 4  # refusals use no arming order
+
+
+def test_the_daily_order_limit(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = ready(live, live_max_orders_per_day=2)
+    assert browser.get(ARMING).json()["ordersRemaining"] == 2
+    assert submit(browser).status_code == 201
+    assert submit(browser).status_code == 201
+    assert code(submit(browser)) == "LIVE_ORDERS_NOT_ARMED"  # arming used up first
+    again = arm(browser)
+    assert (again.status_code, code(again)) == (403, "LIVE_LIMIT_EXCEEDED")
+    assert broker.place_calls == 2
+
+
+def test_outside_the_trading_window(live: Callable[..., LiveSetup]) -> None:
+    # The fake clock starts at 11:30 IST, so an 11:00 close puts it after hours.
+    browser, broker, _ = ready(live, live_window_end="11:00")
+    response = submit(browser)
+    assert (response.status_code, code(response)) == (403, "OUTSIDE_TRADING_WINDOW")
+    assert broker.place_calls == 0
+
+
+def test_a_stale_quote_fails_closed(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = ready(live)
+    broker.quote_age_seconds = 5
+    response = submit(browser)
+    assert (response.status_code, code(response)) == (403, "RISK_BLOCKED")
+    assert broker.place_calls == 0
+    assert browser.get(ARMING).json()["ordersRemaining"] == 4
+
+
+# ------------------------------------------------------------------ happy path
+
+
+def test_a_filled_ioc_buy_is_acknowledged_with_timing(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = ready(live)
+    key = str(uuid.uuid4())
+    response = submit(browser, key=key)
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["state"] == "acknowledged" and body["clientOrderId"] == key
+    assert body["brokerOrderId"].startswith("SIM")
+    assert set(body) <= {
+        "clientOrderId",
+        "state",
+        "brokerOrderId",
+        "filledQuantity",
+        "createdAt",
+        "updatedAt",
+    }
+    timing = response.headers["Server-Timing"]
+    assert timing.startswith("app;dur=") and "broker;dur=" in timing
+    assert broker.place_calls == 1
+    placed = broker.orders()[0]
+    assert placed.tag.startswith("FS") and len(placed.tag) == 20 and placed.tag.isalnum()
+    # the lookup reports the exchange status and fill
+    got = browser.get(f"{ORDERS}/{key}").json()
+    assert got["exchangeStatus"] == "complete" and got["filledQuantity"] == 1
+    assert got["averagePricePaise"] == ASK
+
+
+def test_a_replay_returns_the_stored_result_without_a_second_order(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, broker, _ = ready(live)
+    key = str(uuid.uuid4())
+    first = submit(browser, key=key)
+    again = submit(browser, key=key)
+    assert (first.status_code, again.status_code) == (201, 200)
+    assert again.json()["brokerOrderId"] == first.json()["brokerOrderId"]
+    assert "Server-Timing" not in again.headers
+    assert broker.place_calls == 1
+    assert browser.get(ARMING).json()["ordersRemaining"] == 3
+
+
+def test_the_same_key_for_a_different_order_conflicts(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = ready(live)
+    key = str(uuid.uuid4())
+    assert submit(browser, key=key).status_code == 201
+    other = submit(browser, order(side="SELL", limitPricePaise=BID), key=key)
+    assert (other.status_code, code(other)) == (409, "IDEMPOTENCY_CONFLICT")
+    assert broker.place_calls == 1
+
+
+def test_the_idempotency_key_must_be_a_uuid(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = ready(live)
+    response = submit(browser, key="not-a-uuid")
+    assert (response.status_code, code(response)) == (400, "INVALID_REQUEST")
+    assert broker.place_calls == 0
+
+
+def test_concurrent_requests_with_one_key_send_one_order(live: Callable[..., LiveSetup]) -> None:
+    _browser, broker, client = ready(live)
+    service = client.app.state.live_orders  # type: ignore[attr-defined]
+    owner = uuid.UUID(str(db_rows(DB_URL or "", "SELECT id FROM users")[0]["id"]))
+    key = uuid.uuid4()
+    body = LimitOrderIn(**order())
+
+    async def both() -> list[Any]:
+        return list(
+            await asyncio.gather(service.submit(owner, key, body), service.submit(owner, key, body))
+        )
+
+    results = client.portal.call(both)  # type: ignore[union-attr]
+    assert sorted(r.status_code for r in results) == [200, 201]
+    assert broker.place_calls == 1
+    rows = db_rows(DB_URL or "", "SELECT count(*) AS n FROM live_submissions")
+    assert rows[0]["n"] == 1
+
+
+# ---------------------------------------------------------------- broker outcomes
+
+
+def test_a_definite_rejection_is_stored_and_replays_as_rejected(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, broker, _ = ready(live)
+    broker.script_place("reject")
+    key = str(uuid.uuid4())
+    response = submit(browser, key=key)
+    assert response.status_code == 422
+    assert response.json()["state"] == "rejected"
+    assert response.json()["rejectionCode"] == "BROKER_REJECTED"
+    assert "brokerOrderId" not in response.json()
+    again = submit(browser, key=key)
+    assert (again.status_code, again.json()["state"]) == (200, "rejected")
+    assert broker.place_calls == 1
+
+
+def test_a_timeout_is_unknown_then_reconciled_by_tag_never_resent(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, broker, _ = ready(live)
+    broker.script_place("timeout")  # the order reached the broker, the reply was lost
+    key = str(uuid.uuid4())
+    response = submit(browser, key=key)
+    assert (response.status_code, response.json()["state"]) == (202, "unknown")
+    again = submit(browser, key=key)  # a retry reconciles, it does not resend
+    assert (again.status_code, again.json()["state"]) == (200, "acknowledged")
+    assert again.json()["brokerOrderId"] == broker.orders()[0].broker_order_id
+    assert broker.place_calls == 1
+
+
+def test_a_malformed_reply_is_unknown_and_never_resent(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = ready(live)
+    broker.script_place("malformed")
+    key = str(uuid.uuid4())
+    assert submit(browser, key=key).json()["state"] == "unknown"
+    got = browser.get(f"{ORDERS}/{key}").json()
+    assert got["state"] == "acknowledged"  # the tag matches exactly one broker order
+    assert broker.place_calls == 1
+
+
+def test_a_lost_order_stays_unknown_for_review(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = ready(live)
+    broker.script_place("timeout_lost")
+    key = str(uuid.uuid4())
+    assert submit(browser, key=key).json()["state"] == "unknown"
+    for _ in range(2):
+        got = browser.get(f"{ORDERS}/{key}").json()
+        assert got["state"] == "unknown" and "brokerOrderId" not in got
+    assert broker.place_calls == 1 and broker.orders() == []
+
+
+def test_the_dispatch_marker_is_recorded_before_the_broker_call(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, broker, _ = ready(live)
+    seen: list[Any] = []
+    original = broker.place
+
+    async def spy(order_: Any) -> Any:
+        seen.extend(
+            await asyncio.to_thread(
+                db_rows, DB_URL or "", "SELECT dispatch_started_at, state FROM live_submissions"
+            )
+        )
+        return await original(order_)
+
+    broker.place = spy  # type: ignore[method-assign,assignment]
+    assert submit(browser).status_code == 201
+    assert len(seen) == 1 and seen[0]["dispatch_started_at"] is not None
+    assert seen[0]["state"] == "pending"
+
+
+# ------------------------------------------------------------------------ lookup
+
+
+def test_lookup_is_private_to_the_owner_and_validates_the_key(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, _, _ = ready(live)
+    assert browser.get(f"{ORDERS}/{uuid.uuid4()}").status_code == 404
+    assert browser.get(f"{ORDERS}/nope").status_code == 400
+
+
+# ------------------------------------------------------------------------- cancel
+
+
+def resting_order(browser: Browser, broker: SimulatedBroker) -> str:
+    key = str(uuid.uuid4())
+    response = submit(browser, order(validity="DAY", limitPricePaise=ASK - 100), key=key)
+    assert response.status_code == 201, response.text
+    assert browser.get(f"{ORDERS}/{key}").json()["exchangeStatus"] == "open"
+    return key
+
+
+def test_cancel_an_open_order(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = ready(live)
+    key = resting_order(browser, broker)
+    response = browser.send("POST", f"{ORDERS}/{key}/cancel", headers=browser.headers())
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["exchangeStatus"] == "cancelled" and body["cancelState"] == "confirmed"
+    assert broker.cancel_calls == 1
+    again = browser.send("POST", f"{ORDERS}/{key}/cancel", headers=browser.headers())
+    assert (again.status_code, code(again)) == (409, "ORDER_NOT_OPEN")
+    assert broker.cancel_calls == 1
+
+
+def test_a_filled_order_cannot_be_cancelled(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = ready(live)
+    key = str(uuid.uuid4())
+    assert submit(browser, key=key).status_code == 201
+    response = browser.send("POST", f"{ORDERS}/{key}/cancel", headers=browser.headers())
+    assert (response.status_code, code(response)) == (409, "ORDER_NOT_OPEN")
+    assert broker.cancel_calls == 0
+
+
+def test_a_cancel_timeout_is_unknown_until_the_broker_says(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, broker, _ = ready(live)
+    key = resting_order(browser, broker)
+    broker.script_cancel("timeout")
+    response = browser.send("POST", f"{ORDERS}/{key}/cancel", headers=browser.headers())
+    assert (response.status_code, response.json()["cancelState"]) == (202, "unknown")
+    assert response.json()["exchangeStatus"] == "open"
+    retry = browser.send("POST", f"{ORDERS}/{key}/cancel", headers=browser.headers())
+    assert (
+        retry.json()["cancelState"] == "confirmed" and retry.json()["exchangeStatus"] == "cancelled"
+    )
+
+
+def test_cancel_and_lookup_work_while_disarmed_and_killed(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = ready(live)
+    key = resting_order(browser, broker)
+    killed = browser.send(
+        "PUT", KILL, headers=browser.headers(), json={"engaged": True, "revision": 0}
+    )
+    assert killed.status_code == 200
+    assert browser.get(ARMING).json() == {"armed": False}
+    cancel = browser.send("POST", f"{ORDERS}/{key}/cancel", headers=browser.headers())
+    assert cancel.status_code == 202 and cancel.json()["exchangeStatus"] == "cancelled"
+    assert browser.get(f"{ORDERS}/{key}").status_code == 200
+
+
+# -------------------------------------------------------------------- kill switch
+
+
+def test_the_kill_switch_blocks_new_orders_and_arming(live: Callable[..., LiveSetup]) -> None:
+    browser, broker, _ = ready(live)
+    assert browser.get(KILL).json()["engaged"] is False
+    response = browser.send(
+        "PUT", KILL, headers=browser.headers(), json={"engaged": True, "revision": 0}
+    )
+    assert response.status_code == 200
+    state = response.json()
+    assert state["engaged"] and state["revision"] == 1 and state["updatedBy"] == "owner"
+    assert code(submit(browser)) in {"LIVE_KILL_SWITCH_ENGAGED", "LIVE_ORDERS_NOT_ARMED"}
+    assert code(arm(browser)) == "LIVE_KILL_SWITCH_ENGAGED"
+    assert broker.place_calls == 0
+
+
+def test_engaging_needs_no_step_up_but_releasing_does(live: Callable[..., LiveSetup]) -> None:
+    browser, _, _ = live()
+    db_rows(DB_URL or "", "UPDATE sessions SET step_up_until = NULL")
+    engaged = browser.send(
+        "PUT", KILL, headers=browser.headers(), json={"engaged": True, "revision": 0}
+    )
+    assert engaged.status_code == 200
+    release = browser.send(
+        "PUT", KILL, headers=browser.headers(), json={"engaged": False, "revision": 1}
+    )
+    assert (release.status_code, code(release)) == (403, "STEP_UP_REQUIRED")
+
+
+def test_kill_switch_revisions_guard_concurrent_changes(
+    live: Callable[..., LiveSetup], clock: FakeClock
+) -> None:
+    browser, _, _ = live()
+    assert (
+        browser.send(
+            "PUT", KILL, headers=browser.headers(), json={"engaged": True, "revision": 0}
+        ).status_code
+        == 200
+    )
+    stale = browser.send(
+        "PUT", KILL, headers=browser.headers(), json={"engaged": False, "revision": 0}
+    )
+    assert (stale.status_code, code(stale)) == (409, "REVISION_CONFLICT")
+    open_step_up(clock)
+    ok = browser.send(
+        "PUT", KILL, headers=browser.headers(), json={"engaged": False, "revision": 1}
+    )
+    assert ok.status_code == 200 and ok.json()["engaged"] is False and ok.json()["revision"] == 2
+    assert arm(browser).status_code == 200  # releasing does not arm, but arming works again
+
+
+def test_the_audit_trail_records_arming_orders_and_the_kill_switch(
+    live: Callable[..., LiveSetup],
+) -> None:
+    browser, broker, _ = ready(live)
+    assert submit(browser).status_code == 201
+    browser.send("PUT", KILL, headers=browser.headers(), json={"engaged": True, "revision": 0})
+    actions = {r["action"] for r in db_rows(DB_URL or "", "SELECT action FROM audit_events")}
+    assert {"live.armed", "live.order.reserved", "live.kill_switch.engaged"} <= actions
+    metadata = db_rows(
+        DB_URL or "",
+        "SELECT metadata_redacted FROM audit_events WHERE action = 'live.order.reserved'",
+    )[0]["metadata_redacted"]
+    assert "tag" not in metadata and "token" not in str(metadata).lower()
+    assert broker.place_calls == 1
+    _ = timedelta  # keep the import used by future clock-based cases

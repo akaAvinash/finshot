@@ -203,7 +203,13 @@ class BrokerConnectionService:
                 >= CHECK_INTERVAL
             ]
         for connection_id, provider, account_ref, connected_at in due:
-            self._checked[connection_id] = now
+            # Reserve the connection right before the call, with no await in
+            # between, so a concurrent snapshot cannot send a second check.
+            reserved = self._clock()
+            last = self._checked.get(connection_id)
+            if last is not None and reserved - last < CHECK_INTERVAL:
+                continue
+            self._checked[connection_id] = reserved
             try:
                 async with asyncio.timeout(self._timeout):
                     await adapter.check(provider, account_ref)

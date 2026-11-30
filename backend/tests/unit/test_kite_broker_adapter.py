@@ -340,3 +340,14 @@ async def test_check_refuses_another_account_and_a_missing_token(tmp_path: Path)
         await adapter.check("zerodha", "AB1234")
     with pytest.raises(BrokerCapabilityUnsupportedError):
         await adapter.check("fyers", "AB1234")
+
+
+@pytest.mark.parametrize("profile", [{}, {"user_id": ""}, {"user_id": None}, {"user_id": 7}])
+async def test_a_profile_without_a_user_id_is_malformed_not_a_mismatch(
+    tmp_path: Path, profile: dict[str, Any]
+) -> None:
+    adapter, _ = make(tmp_path, {("GET", "/user/profile"): profile})
+    with pytest.raises(BrokerMalformedResponseError):
+        await adapter.check("zerodha", "AB1234")
+    with pytest.raises(BrokerMalformedResponseError):
+        await adapter.fetch_portfolio("zerodha", "AB1234", ["holdings_read"], NOW)

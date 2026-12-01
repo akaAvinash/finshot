@@ -5,9 +5,9 @@ import { ownerMarketClient } from "@/lib/api/market-client";
 import type { MarketSession, OwnerQuote } from "@/lib/api/market-types";
 import { stagingError } from "@/lib/api/staging-client";
 
-const maxQuoteAgeMs = 2000;
+const maxQuoteAgeMs = 15000;
 const refreshMs = 1000;
-const tickPaise = 5;
+const tickPaise = 1;
 
 type QuoteReading = { session: MarketSession; quote?: OwnerQuote };
 type QuoteResult = { status: "loading" } | { status: "error"; message: string } | ({ status: "ready" } & QuoteReading);

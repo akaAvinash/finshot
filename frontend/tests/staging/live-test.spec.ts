@@ -151,8 +151,8 @@ test("searches old and new symbols, previews a live limit and preserves edits be
   await live.selectInstrument("Zomato", "ETERNAL");
   await expect(live.quote()).toContainText("₹100.05");
   await expect(live.quote()).toContainText("Quote age");
-  await expect(live.maxPriceInput()).toHaveValue("10060");
-  await expect(page.getByText("= ₹100.60 per share", { exact: true })).toBeVisible();
+  await expect(live.maxPriceInput()).toHaveValue("10056");
+  await expect(page.getByText("= ₹100.56 per share", { exact: true })).toBeVisible();
   await live.setMaxPrice("50001");
   await expect(live.startButton()).toBeDisabled();
   await expect(live.alerts()).toHaveText("Maximum buy price exceeds the ₹500 order limit.");

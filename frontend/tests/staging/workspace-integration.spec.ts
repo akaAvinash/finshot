@@ -1,4 +1,5 @@
-import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+import { ruleSignal, scannerPage, scannerStatus } from "../fixtures/owner-scanner";
 import { signInStaging } from "./staging-helpers";
 
 const fixture = "http://127.0.0.1:3102/__fixture";
@@ -269,7 +270,7 @@ test("shows the request ID and reconciles an unconfirmed backtest before offerin
 });
 
 test("shows read-only agent health and pages server events without enabling commands", async ({ page, context, request }) => {
-  for (const path of ["backtests/preview", "agents", "agents/health", "agents/events"]) {
+  for (const path of ["backtests/preview", "agents", "agents/health", "agents/events", "market/owner/scanner", "market/owner/scanner/signals"]) {
     expect((await request.get(`/api/v1/${path}`)).status()).toBe(401);
   }
   await signInStaging(page);
@@ -286,47 +287,36 @@ test("shows read-only agent health and pages server events without enabling comm
   await expect(page.getByText(/acknowledging or dismissing items are unavailable/)).toBeVisible();
   expect((await context.request.post("/api/v1/agents/events")).status()).toBe(405);
   expect((await context.request.get("/api/v1/agents/events?userId=other")).status()).toBe(400);
+  expect((await context.request.get("/api/v1/market/owner/scanner")).status()).toBe(403);
 });
 
-test("shows the owner the Zerodha feed status separately from scanner signals and paper activity", async ({ page }) => {
-  const subscriptions: WebSocketRoute[] = [];
-  await page.routeWebSocket(/\/api\/v1\/market\/stream\?instrumentIds=/, (socket) => {
-    if (new URL(socket.url()).searchParams.get("instrumentIds") === "NSE:NIFTY50") subscriptions.push(socket);
-  });
+test("shows owner scanner status and signals separately from paper activity", async ({ page, context }) => {
+  const api = "/api/v1/market/owner/scanner";
   await signInStaging(page, "/agents", "98765 43227");
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/agents");
 
+  const disabled = await context.request.get(`${api}/signals?limit=100&cursor=older&instrumentId=NSE%3AM%26M`);
+  expect(disabled.status()).toBe(404);
+  expect(await disabled.json()).toMatchObject({ code: "NOT_FOUND", message: "Auth fixture error" });
+  expect((await context.request.get(`${api}/signals?unexpected=1`)).status()).toBe(400);
+  expect((await context.request.post(api)).status()).toBe(405);
+  expect((await context.request.post(`${api}/signals`)).status()).toBe(405);
+
+  await page.goto("/agents");
   const scanner = page.getByRole("region", { name: "Live Market Scanner" });
+  await expect(scanner.getByText("Market scanner is not enabled.")).toBeVisible();
+  await page.route(`**${api}`, (route) => route.fulfill({ json: scannerStatus("run-1", "tokenExpired") }));
+  await page.route(`**${api}/signals?*`, (route) => route.fulfill({ json: scannerPage([ruleSignal(1)]) }));
+  await page.reload();
+
   const signals = scanner.getByRole("region", { name: "Scanner signals" });
-  await expect(scanner.getByText("Connecting to live prices…")).toBeVisible();
-  await expect(signals.getByText("Awaiting live signals from the scanner service.", { exact: true })).toBeVisible();
+  await expect(signals.getByText(ruleSignal(1).reason, { exact: true })).toBeVisible();
+  await expect(scanner.getByText("Zerodha session ended")).toBeVisible();
+  await expect(scanner.getByRole("link", { name: "Reconnect in Brokers" })).toHaveAttribute("href", "/brokers");
+  await expect(scanner.getByRole("region", { name: "Watched instruments" })).toContainText("NSE:SBIN");
+  await scanner.getByText("Scanner rules", { exact: true }).click();
+  await expect(scanner.getByText("Checks spreads of at least 50 bps.")).toBeVisible();
   await expect(page.getByRole("region", { name: "Advisory activity" })).toContainText("A large move was observed in the demo replay.");
   await expect(scanner).not.toContainText("demo replay");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
-  await expect.poll(() => subscriptions.length).toBe(1);
-
-  const asOf = await page.evaluate(() => new Date().toISOString());
-  const socket = subscriptions[0];
-  const session = {
-    exchange: "NSE", timezone: "Asia/Kolkata", status: "open",
-    opensAt: "2026-12-01T03:45:00Z", closesAt: "2026-12-01T10:00:00Z",
-  };
-  socket.send(JSON.stringify({
-    type: "snapshot", source: "market", session, unknown: [],
-    quotes: [{
-      instrumentId: "NSE:NIFTY50", price: 25_900, previousClose: 25_890, change: 10, changePercent: 0.04,
-      open: 25_885, low: 25_881, high: 25_911, volume: null, trend: "up", asOf,
-    }],
-  }));
-  await expect(scanner.getByText("Live quotes", { exact: true })).toBeVisible();
-  await expect(signals).toContainText("Awaiting live signals from the scanner service.");
-
-  socket.send(JSON.stringify({ type: "status", state: "stale", sentAt: asOf }));
-  await expect(scanner.getByText("Stale quotes", { exact: true })).toBeVisible();
-  socket.send(JSON.stringify({ type: "status", state: "unavailable", reason: "brokerSessionEnded", sentAt: asOf }));
-  await expect(scanner.getByText("Zerodha session ended.")).toBeVisible();
-  await expect(scanner.getByRole("link", { name: "Reconnect in Brokers" })).toHaveAttribute("href", "/brokers");
-  await expect(scanner.getByText(/Latest quote/)).toHaveCount(0);
-  await expect(signals.getByRole("listitem")).toHaveCount(0);
 });

@@ -1,47 +1,185 @@
 import { act, render, screen, within } from "@testing-library/react";
-import type { ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LiveMarketScanner } from "@/components/agents/live-market-scanner";
+import { feedSignal, ruleSignal, scannerFixtureNow, scannerPage, scannerStatus } from "../fixtures/owner-scanner";
 
-vi.mock("@/components/markets/owner-quote-feed", () => ({
-  OwnerQuoteProvider: ({ children }: { children: ReactNode }) => children,
-  OwnerQuoteNotice: () => <p>Live quotes</p>,
-  useOwnerQuoteFeed: () => undefined,
-}));
+const router = vi.hoisted(() => ({ replace: vi.fn() }));
+vi.mock("next/navigation", () => ({ useRouter: () => router }));
 
-afterEach(() => vi.useRealTimers());
+const statusPath = "/api/v1/market/owner/scanner";
+const signalsPath = `${statusPath}/signals`;
+const ok = (value: unknown) => Response.json(value);
+const fail = (status: number, code: string) => Response.json({ code }, { status });
+const signalList = () => within(screen.getByRole("region", { name: "Scanner signals" }));
+
+function mockScanner(handler: (url: URL) => Response) {
+  const fetch = vi.fn((path: string) => Promise.resolve(handler(new URL(path, "https://finshot.test"))));
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+
+async function mount() {
+  await act(async () => { render(<LiveMarketScanner />); });
+}
+
+async function advance(ms = 5000) {
+  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(scannerFixtureNow));
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  router.replace.mockClear();
+  vi.useRealTimers();
+});
 
 describe("Live Market Scanner", () => {
-  it("distinguishes a connected quote feed from a scanner service with no data source yet", () => {
-    const { rerender } = render(<LiveMarketScanner />);
-    const signals = screen.getByRole("region", { name: "Scanner signals" });
-    expect(screen.getByText("Live quotes")).toBeVisible();
-    expect(signals).toHaveTextContent("Awaiting live signals from the scanner service.");
-
-    rerender(<LiveMarketScanner signals={[]} />);
-    expect(signals).toHaveTextContent("No signals in the current view.");
+  it("shows severities, rule and feed events, instrument freshness, and advancing quote age", async () => {
+    const fetch = mockScanner(({ pathname }) => ok(pathname === statusPath ? scannerStatus() : scannerPage([ruleSignal(2), feedSignal(1)])));
+    await mount();
+    expect(fetch).toHaveBeenCalledWith(`${signalsPath}?limit=100`, expect.objectContaining({ mode: "same-origin", cache: "no-store" }));
+    const status = within(screen.getByRole("region", { name: "Market scanner status" }));
+    expect(status.getByText("Live")).toBeVisible();
+    expect(status.getByText("Scanning")).toBeVisible();
+    expect(status.getByText("Quotes stale after 15 s")).toBeVisible();
+    const [rule, feed] = signalList().getAllByRole("listitem");
+    expect(rule).toHaveTextContent("NSE:SBIN");
+    expect(rule).toHaveTextContent("Fast move");
+    expect(rule).toHaveTextContent("Warning");
+    expect(rule).toHaveTextContent(ruleSignal(2).reason);
+    expect(within(rule).getByText("Feed at observation")).toBeVisible();
+    expect(within(rule).getByText("Live", { exact: true })).toBeVisible();
+    expect(within(rule).getByText("12 s ago")).toHaveAttribute("datetime", "2026-12-01T04:30:00Z");
+    expect(rule.querySelector("time[datetime='2026-12-01T04:30:02Z']")).toBeInTheDocument();
+    expect(feed).toHaveTextContent("Feed event");
+    expect(feed).toHaveTextContent("Feed degraded");
+    expect(feed).toHaveTextContent(feedSignal(1).reason);
+    expect(feed).toHaveTextContent("Feed stale");
+    expect(feed).not.toHaveTextContent(/Data age|NSE:/);
+    const watched = within(screen.getByRole("region", { name: "Watched instruments" }));
+    expect(watched.getByText("Fresh", { exact: true })).toBeVisible();
+    expect(watched.getByText("No quote yet")).toBeVisible();
+    expect(watched.getAllByRole("listitem")[0]).toHaveTextContent("Last signal");
+    await advance(1000);
+    expect(within(rule).getByText("13 s ago")).toBeVisible();
+    expect(watched.getByText("13 s ago")).toBeVisible();
   });
 
-  it("shows the instrument, reason, and advancing age of the data behind an advisory", () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-12-01T04:30:12Z"));
-    render(<LiveMarketScanner signals={[{
-      id: "signal-1",
-      instrumentId: "NSE:SBIN",
-      reason: "Volume exceeded the prevailing five-minute range.",
-      dataAsOf: "2026-12-01T04:30:00Z",
-      flaggedAt: "2026-12-01T04:30:02Z",
-    }]} />);
-    const signal = screen.getByRole("listitem");
-    expect(within(signal).getByRole("heading", { name: "SBIN" })).toBeVisible();
-    expect(signal).toHaveTextContent("NSE:SBIN");
-    expect(signal).toHaveTextContent("Volume exceeded the prevailing five-minute range.");
-    expect(within(signal).getByText("Flagged").nextElementSibling?.querySelector("time"))
-      .toHaveAttribute("datetime", "2026-12-01T04:30:02Z");
+  it("shows the reconnect link and paused scanner when the token has expired", async () => {
+    mockScanner(({ pathname }) => ok(pathname === statusPath ? scannerStatus("run-1", "tokenExpired") : scannerPage()));
+    await mount();
+    expect(screen.getByText("Zerodha session ended")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Reconnect in Brokers" })).toHaveAttribute("href", "/brokers");
+    expect(screen.getByText("Paused")).toBeVisible();
+    expect(signalList().getByText("No signals in this scanner run.")).toBeVisible();
+  });
 
-    act(() => vi.advanceTimersByTime(1000));
-    expect(within(signal).getByText("13 s ago")).toHaveAttribute("datetime", "2026-12-01T04:30:00Z");
-    act(() => vi.advanceTimersByTime(60_000));
-    expect(within(signal).getByText("1 min ago")).toBeVisible();
+  it("catches up across two pages, merges by ID, and drops older-run signals on restart", async () => {
+    let runId = "run-1";
+    let burst = false;
+    const cursors: (string | null)[] = [];
+    mockScanner(({ pathname, searchParams }) => {
+      if (pathname === statusPath) return ok(scannerStatus(runId));
+      const cursor = searchParams.get("cursor");
+      cursors.push(cursor);
+      if (runId === "run-2") return ok(scannerPage([ruleSignal(1, runId)], null, runId));
+      if (!burst) return ok(scannerPage([ruleSignal(1)]));
+      return ok(cursor ? scannerPage([ruleSignal(2), ruleSignal(1)], "past-known")
+        : scannerPage([ruleSignal(4), ruleSignal(3)], "next"));
+    });
+    await mount();
+    burst = true;
+    await advance();
+    expect(cursors).toEqual([null, null, "next"]);
+    expect(signalList().getAllByRole("listitem")).toHaveLength(4);
+    expect(signalList().getAllByRole("listitem")[0]).toHaveTextContent(ruleSignal(4).reason);
+
+    runId = "run-2";
+    await advance();
+    expect(signalList().getAllByRole("listitem")).toHaveLength(1);
+    expect(signalList().getByText(ruleSignal(1, runId).reason)).toBeVisible();
+    expect(signalList().queryByText(ruleSignal(1).reason)).not.toBeInTheDocument();
+    expect(cursors.at(-1)).toBeNull();
+  });
+
+  it("restarts from the first page on an invalid cursor", async () => {
+    const cursors: (string | null)[] = [];
+    mockScanner(({ pathname, searchParams }) => {
+      if (pathname === statusPath) return ok(scannerStatus());
+      const cursor = searchParams.get("cursor");
+      cursors.push(cursor);
+      if (cursor) return fail(400, "INVALID_REQUEST");
+      return ok(cursors.length === 1 ? scannerPage([ruleSignal(2)], "expired") : scannerPage([ruleSignal(1)]));
+    });
+    await mount();
+    expect(cursors).toEqual([null, "expired", null]);
+    expect(signalList().getAllByRole("listitem")).toHaveLength(1);
+    expect(signalList().getByText(ruleSignal(1).reason)).toBeVisible();
+  });
+
+  it("pauses polling in a hidden tab and refreshes immediately on return", async () => {
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const fetch = mockScanner(({ pathname }) => ok(pathname === statusPath ? scannerStatus() : scannerPage()));
+    await mount();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advance(15_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    hidden.mockReturnValue(false);
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(fetch).toHaveBeenCalledTimes(4);
+    await advance();
+    expect(fetch).toHaveBeenCalledTimes(6);
+  });
+
+  it("stops polling when the scanner is disabled", async () => {
+    const fetch = mockScanner(() => fail(404, "NOT_FOUND"));
+    await mount();
+    expect(screen.getByText("Market scanner is not enabled.")).toBeVisible();
+    await advance(15_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears the displayed rows on error and recovers without a demo fallback", async () => {
+    let mode: "normal" | "server-error" | "network-error" = "normal";
+    mockScanner(({ pathname }) => {
+      if (mode === "server-error") return fail(500, "INTERNAL_ERROR");
+      if (mode === "network-error") throw new TypeError("Connection dropped");
+      return ok(pathname === statusPath ? scannerStatus() : scannerPage([ruleSignal(1)]));
+    });
+    await mount();
+    expect(signalList().getByText(ruleSignal(1).reason)).toBeVisible();
+    mode = "server-error";
+    await advance();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load the live market scanner.");
+    expect(screen.queryByRole("region", { name: "Scanner signals" })).not.toBeInTheDocument();
+    expect(screen.queryByText(ruleSignal(1).reason)).not.toBeInTheDocument();
+    mode = "network-error";
+    await advance();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load the live market scanner.");
+    expect(screen.queryByRole("region", { name: "Scanner signals" })).not.toBeInTheDocument();
+    mode = "normal";
+    await advance();
+    expect(signalList().getByText(ruleSignal(1).reason)).toBeVisible();
+  });
+
+  it.each(["MARKET_OWNER_FORBIDDEN", "TESTER_ACCESS_DENIED"])("hides the panel after %s", async (code) => {
+    mockScanner(() => fail(403, code));
+    await mount();
+    expect(screen.queryByRole("region", { name: "Live Market Scanner" })).not.toBeInTheDocument();
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
+  it("redirects an expired session through sign-in", async () => {
+    mockScanner(() => fail(401, "UNAUTHENTICATED"));
+    await mount();
+    expect(router.replace).toHaveBeenCalledWith("/login");
+    expect(screen.queryByRole("region", { name: "Live Market Scanner" })).not.toBeInTheDocument();
   });
 });

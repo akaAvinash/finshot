@@ -42,7 +42,7 @@ export type MarketOverview = {
   quotes: InstrumentQuote[];
 };
 
-export type OwnerQuote = InstrumentQuote & { asOf: string };
+export type OwnerQuote = InstrumentQuote & { asOf: string; bestBid?: number | null; bestAsk?: number | null };
 export type OwnerMarketQuotes = { source: "market"; session: MarketSession; quotes: OwnerQuote[]; unknown: string[] };
 export type OwnerInstrumentSearch = { source: "market"; instruments: Instrument[]; truncated: boolean };
 

@@ -317,3 +317,11 @@ async def test_states_survive_rollovers_only_until_their_expiry() -> None:
     clock.now = T0 + timedelta(days=15)  # and after the second
     await pipeline.refresh_chains()
     assert expiries_held() == {weeks[2]}
+
+
+async def test_a_chain_short_of_expiries_is_loaded_again() -> None:
+    clock = Clock()
+    pipeline, _ = make(clock, expiries=2)  # the fake chain lists one expiry
+    await pipeline.refresh_chains()
+    await pipeline.refresh_chains()
+    assert pipeline._hub.source.calls == 2  # type: ignore[attr-defined]

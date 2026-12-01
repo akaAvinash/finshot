@@ -124,3 +124,14 @@ def test_parse_drops_non_finite_strikes() -> None:
     assert [c.instrument_id for c in parse_nfo_options(text, {"NIFTY"})] == [
         "NFO:NIFTY25DEC24500CE"
     ]
+
+
+def test_window_keeps_one_contract_per_strike_and_side() -> None:
+    contracts = chain([date(2026, 12, 8)], [24450, 24500, 24550])
+    twin = OptionContract("NFO:NIFTYX24500CE", 99, "NIFTY", date(2026, 12, 8), 24500.0, "CE")
+    window = select_window(
+        [*contracts, twin], 24500.0, today=TODAY, expiries=1, strikes_each_side=1
+    )
+    assert len(window.contracts) == 3 * 2
+    calls = [c for c in window.contracts if c.strike == 24500 and c.option_type == "CE"]
+    assert len(calls) == 1

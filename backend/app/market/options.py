@@ -127,6 +127,12 @@ def select_window(
             atm = strikes[centre]
         low = max(centre - strikes_each_side, 0)
         keep = set(strikes[low : centre + strikes_each_side + 1])
-        chosen.extend(c for c in by_expiry[expiry] if c.strike in keep)
+        # One contract per strike and side, so the universe never exceeds
+        # the size the startup budget counted (the first id wins).
+        seen: set[tuple[float, str]] = set()
+        for c in sorted(by_expiry[expiry], key=lambda c: c.instrument_id):
+            if c.strike in keep and (c.strike, c.option_type) not in seen:
+                seen.add((c.strike, c.option_type))
+                chosen.append(c)
     chosen.sort(key=lambda c: c.instrument_id)
     return UnderlyingWindow(atm, tuple(upcoming), tuple(chosen), tuple(centres))

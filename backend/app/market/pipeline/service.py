@@ -179,7 +179,13 @@ class OptionsPipeline:
             if underlying is not None:
                 chains[underlying].append(contract)
         self._chains = chains
-        missing = [u for u, listed in chains.items() if not listed]
+        # Complete means every underlying lists as many upcoming expiries
+        # as configured; anything less is used but loaded again.
+        missing = [
+            u
+            for u, listed in chains.items()
+            if len({c.expiry for c in listed if c.expiry >= today}) < self._config.expiries
+        ]
         if missing:
             # Keep what loaded, but try again on the next pass instead of
             # treating the day as done with an underlying uncovered.

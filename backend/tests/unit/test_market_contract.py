@@ -92,7 +92,12 @@ def test_contract_lists_three_read_only_market_operations(contract: dict[str, An
         if path.startswith(f"{MARKET}/"):
             assert set(operations) == {"get"}, path
     owner = {path for path in contract["paths"] if path.startswith(f"{MARKET}/owner/")}
-    assert owner == {f"{MARKET}/owner/quotes", f"{MARKET}/owner/instruments"}
+    assert owner == {
+        f"{MARKET}/owner/quotes",
+        f"{MARKET}/owner/instruments",
+        f"{MARKET}/owner/scanner",
+        f"{MARKET}/owner/scanner/signals",
+    }
 
 
 def test_every_market_operation_is_served(contract: dict[str, Any], client: TestClient) -> None:

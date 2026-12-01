@@ -62,7 +62,7 @@ export function PortfolioCard({ points }: { points: PortfolioPoint[] }) {
       {last !== undefined && change !== undefined ? (
         <>
           <div className="mx-4 mb-1 mt-3 flex flex-wrap items-baseline gap-x-2 gap-y-1 sm:mx-5">
-            <p className="text-2xl font-semibold tracking-[-0.055em] tabular-nums">{formatInr(last)}</p>
+            <p className="text-4xl font-semibold tracking-[-0.06em] tabular-nums sm:text-5xl">{formatInr(last)}</p>
             <p className={cn("text-xs font-medium tabular-nums", change >= 0 ? "text-positive" : "text-negative")}>
               {formatPercent(change)} <span className="text-muted-foreground">over {range.description}</span>
             </p>

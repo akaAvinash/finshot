@@ -5,10 +5,13 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const error = (status, code, message = code) => [status, { code, message }];
 const now = () => new Date().toISOString();
 const instruments = [
+  { id: "NSE:NIFTY50", symbol: "NIFTY 50", name: "NSE Nifty 50", kind: "index", aliases: ["nifty"] },
+  { id: "NSE:SBIN", symbol: "SBIN", name: "State Bank of India", aliases: ["sbi"] },
   { id: "NSE:M&M", symbol: "M&M", name: "Mahindra & Mahindra", aliases: ["mahindra"] },
   { id: "NSE:ETERNAL", symbol: "ETERNAL", name: "Eternal Limited", aliases: [] },
-].map((item) => ({ ...item, exchange: "NSE", currency: "INR", kind: "equity" }));
+].map((item) => ({ kind: "equity", ...item, exchange: "NSE", currency: "INR" }));
 const prices = new Map([["NSE:M&M", 250], ["NSE:ETERNAL", 100.05]]);
+const quotePrices = new Map([...prices, ["NSE:NIFTY50", 23200], ["NSE:SBIN", 575]]);
 
 export function probeInstruments(query, limit) {
   const term = query?.trim().toLowerCase();
@@ -19,21 +22,28 @@ export function probeInstruments(query, limit) {
 }
 
 export function probeQuotes(instrumentIds, mode) {
-  const id = instrumentIds?.split(",")[0];
-  if (!id || id !== instrumentIds) return error(400, "INVALID_REQUEST");
+  const ids = instrumentIds?.split(",") ?? [];
+  if (!ids.length || ids.length > 100 || new Set(ids).size !== ids.length ||
+      ids.some((id) => !/^NSE:[A-Z0-9_.&-]+$/.test(id))) return error(400, "INVALID_REQUEST");
   if (mode === "unavailable") return error(503, "MARKET_DATA_UNAVAILABLE");
   const currentTime = Date.now();
-  const price = (prices.get(id) ?? 0) + (mode === "moving" && id === "NSE:ETERNAL" ? 1.25 : 0);
-  const asOf = new Date(currentTime - (mode === "stale" ? 30_000 : 0)).toISOString();
+  const quotes = ids.flatMap((instrumentId) => {
+    const lastPrice = quotePrices.get(instrumentId);
+    if (lastPrice === undefined) return [];
+    const price = lastPrice + (mode === "moving" && instrumentId === "NSE:ETERNAL" ? 1.25 : 0);
+    const ageMs = instrumentId === "NSE:SBIN" ? 60_000 : mode === "stale" ? 30_000 : 0;
+    return [{ instrumentId, price, previousClose: price - 1, change: 1, changePercent: 100 / (price - 1),
+      open: price - 1, high: price + 1, low: price - 1, volume: instrumentId === "NSE:NIFTY50" ? null : 100,
+      trend: "up", asOf: new Date(currentTime - ageMs).toISOString() }];
+  });
   return [200, {
-    source: "market", unknown: price ? [] : [id],
+    source: "market", unknown: ids.filter((id) => !quotePrices.has(id)),
     session: {
       exchange: "NSE", timezone: "Asia/Kolkata", status: mode === "closed" ? "closed" : "open",
       opensAt: new Date(currentTime - 3_600_000).toISOString(),
       closesAt: new Date(currentTime + (mode === "closed" ? -60_000 : 3_600_000)).toISOString(),
     },
-    quotes: price ? [{ instrumentId: id, price, previousClose: price - 1, change: 1, changePercent: 1,
-      open: price - 1, high: price + 1, low: price - 1, volume: 100, trend: "up", asOf }] : [],
+    quotes,
   }];
 }
 

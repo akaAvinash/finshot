@@ -20,7 +20,9 @@ function Change({ value, compact = false }: { value: number; compact?: boolean }
   );
 }
 
-export function MarketStrip({ indices, label = "Sample market indices" }: { indices: MarketQuote[]; label?: string }) {
+export type DashboardQuote = Pick<MarketQuote, "symbol" | "name"> & Partial<Pick<MarketQuote, "price" | "changePercent">> & { status?: string };
+
+export function MarketStrip({ indices, label = "Sample market indices" }: { indices: DashboardQuote[]; label?: string }) {
   return (
     <Card aria-label={label} className={cn("grid divide-border", indices.length > 3
       ? "grid-cols-2 [&>div]:border-b [&>div:nth-child(odd)]:border-r [&>div]:border-border min-[800px]:grid-cols-4 min-[800px]:divide-x min-[800px]:[&>div]:border-b-0 min-[800px]:[&>div:nth-child(odd)]:border-r-0"
@@ -28,10 +30,11 @@ export function MarketStrip({ indices, label = "Sample market indices" }: { indi
       {indices.map((quote) => (
         <div key={quote.symbol} className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-1 px-4 py-3 sm:py-3.5">
           <span className="text-xs font-semibold tracking-wide text-muted-foreground">{quote.symbol}</span>
-          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+          {quote.price !== undefined && quote.changePercent !== undefined && <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
             <span className="text-sm font-semibold tabular-nums">{formatPrice(quote.price)}</span>
             <Change value={quote.changePercent} />
-          </div>
+          </div>}
+          {quote.status && <span className="w-full text-xs text-muted-foreground">{quote.status}</span>}
         </div>
       ))}
     </Card>
@@ -79,7 +82,7 @@ export function MetricGrid({ metrics }: { metrics: DashboardMetric[] }) {
 }
 
 export function Watchlist({ quotes, description = "Sample NSE equity quotes", empty = "No sample quotes available." }: {
-  quotes: MarketQuote[]; description?: string; empty?: string;
+  quotes: DashboardQuote[]; description?: string; empty?: string;
 }) {
   return (
     <Card aria-labelledby="watchlist-heading" className="overflow-hidden">
@@ -94,15 +97,18 @@ export function Watchlist({ quotes, description = "Sample NSE equity quotes", em
       </div>
       {quotes.length > 0 ? (
         <ul className="divide-y divide-border px-4 sm:px-5">
-          {quotes.map(({ symbol, name, price, changePercent }) => (
+          {quotes.map(({ symbol, name, price, changePercent, status }) => (
             <li key={symbol} className="flex items-baseline justify-between gap-2 py-2.5">
               <div className="min-w-0">
                 <p className="text-sm font-semibold">{symbol}</p>
                 <p className="truncate text-xs text-muted-foreground" title={name}>{name}</p>
               </div>
-              <div className="flex shrink-0 items-baseline gap-2 tabular-nums">
-                <span className="text-sm font-medium">{formatPrice(price)}</span>
-                <span className="min-w-13 text-right"><Change value={changePercent} compact /></span>
+              <div className="grid shrink-0 justify-items-end gap-0.5 tabular-nums">
+                {price !== undefined && changePercent !== undefined && <div className="flex items-baseline gap-2">
+                  <span className="text-sm font-medium">{formatPrice(price)}</span>
+                  <span className="min-w-13 text-right"><Change value={changePercent} compact /></span>
+                </div>}
+                {status && <span className="text-xs text-muted-foreground">{status}</span>}
               </div>
             </li>
           ))}

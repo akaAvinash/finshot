@@ -11,10 +11,11 @@ import asyncio
 import math
 import random
 from collections.abc import Callable, Sequence
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Protocol
 
 from app.market.demo import _LISTINGS, _Listing
+from app.market.options import OPTION_UNDERLYINGS, OptionContract
 from app.market.schemas import MarketCandle, Timeframe
 from app.market.stream.ticks import (
     INTERVAL_MINUTES,
@@ -78,6 +79,12 @@ class TickSource(Protocol):
         broker's catalog; raises SourceUnavailableError when it cannot."""
         ...
 
+    async def option_chain(self, names: frozenset[str]) -> list[OptionContract]:
+        """The NFO index options of the named underlyings (for example
+        NIFTY); their ids become subscribable. Raises SourceUnavailableError
+        when the broker's list cannot be read."""
+        ...
+
     async def history(self, instrument_id: str, timeframe: Timeframe) -> list[MarketCandle]:
         """Recent candles, oldest first, ending with the current bar."""
         ...
@@ -111,6 +118,7 @@ class MockTickSource:
         self._random = random.Random(seed)  # noqa: S311 - mock prices, not security
         self._listings: dict[str, _Listing] = {listing.id: listing for listing in _LISTINGS}
         self._state: dict[str, Tick] = {}
+        self._options: dict[str, OptionContract] = {}
 
     def instrument_ids(self) -> frozenset[str]:
         return frozenset(self._listings)
@@ -118,8 +126,40 @@ class MockTickSource:
     async def has_instrument(self, instrument_id: str) -> bool:
         return instrument_id in self._listings
 
+    async def option_chain(self, names: frozenset[str]) -> list[OptionContract]:
+        """MOCK contracts: three weekly Tuesday expiries and 40 strikes either
+        side of each underlying's demo close."""
+        today = session_day(self._clock())
+        first = today + timedelta(days=(1 - today.weekday()) % 7)
+        tuesdays = [first + timedelta(days=7 * week) for week in range(3)]
+        chain: list[OptionContract] = []
+        for underlying, name in OPTION_UNDERLYINGS.items():
+            listing = self._listings.get(underlying)
+            if name not in names or listing is None:
+                continue
+            step = _MOCK_STRIKE_STEPS.get(name, 50)
+            centre = round(listing.close / step) * step
+            for expiry in tuesdays:
+                for offset in range(-40, 41):
+                    strike = centre + offset * step
+                    for kind in ("CE", "PE"):
+                        contract = OptionContract(
+                            instrument_id=f"NFO:{_mock_symbol(name, expiry, strike, kind)}",
+                            token=0,
+                            name=name,
+                            expiry=expiry,
+                            strike=float(strike),
+                            option_type="CE" if kind == "CE" else "PE",
+                        )
+                        chain.append(contract)
+                        self._options[contract.instrument_id] = contract
+        return chain
+
     def _current(self, instrument_id: str) -> Tick:
         tick = self._state.get(instrument_id)
+        if tick is None and instrument_id in self._options:
+            tick = self._first_option_tick(self._options[instrument_id])
+            self._state[instrument_id] = tick
         if tick is None:
             listing = self._listings[instrument_id]
             price = listing.close
@@ -136,8 +176,30 @@ class MockTickSource:
             self._state[instrument_id] = tick
         return tick
 
+    def _first_option_tick(self, contract: OptionContract) -> Tick:
+        underlying = next(u for u, n in OPTION_UNDERLYINGS.items() if n == contract.name)
+        spot = self._current(underlying).price
+        distance = spot - contract.strike
+        if contract.option_type == "PE":
+            distance = -distance
+        time_value = spot * 0.004 * math.exp(-((distance / (spot * 0.02)) ** 2)) + 1.0
+        price = max(_round_tick(max(distance, 0.0) + time_value), 0.05)
+        return Tick(
+            instrument_id=contract.instrument_id,
+            price=price,
+            open=price,
+            high=price,
+            low=price,
+            previous_close=price,
+            volume=0,
+            exchange_time=self._clock(),
+            oi=self._random.randint(50, 2_000) * 75,
+        )
+
     def _step(self, instrument_id: str) -> Tick:
         last = self._current(instrument_id)
+        if instrument_id in self._options:
+            return self._step_option(last)
         listing = self._listings[instrument_id]
         size = 0.01 if listing.is_index else 0.05
         price = max(_round_tick(last.price * (1 + self._random.gauss(0, 0.0004)), size), size)
@@ -157,6 +219,25 @@ class MockTickSource:
             best_ask=None if listing.is_index else _round_tick(price + size, size),
         )
         self._state[instrument_id] = tick
+        return tick
+
+    def _step_option(self, last: Tick) -> Tick:
+        price = max(_round_tick(last.price * (1 + self._random.gauss(0, 0.002))), 0.05)
+        oi = max((last.oi or 0) + self._random.randint(-4, 6) * 75, 0)
+        tick = Tick(
+            instrument_id=last.instrument_id,
+            price=price,
+            open=last.open,
+            high=max(last.high, price),
+            low=min(last.low, price),
+            previous_close=last.previous_close,
+            volume=(last.volume or 0) + self._random.randint(0, 20) * 75,
+            exchange_time=self._clock(),
+            best_bid=max(_round_tick(price - 0.05), 0.05),
+            best_ask=_round_tick(price + 0.05),
+            oi=oi,
+        )
+        self._state[last.instrument_id] = tick
         return tick
 
     async def history(self, instrument_id: str, timeframe: Timeframe) -> list[MarketCandle]:
@@ -198,9 +279,18 @@ class MockTickSource:
     ) -> None:
         while True:
             heartbeat()
-            for instrument_id in sorted(wanted.ids & set(self._listings)):
+            known = self._listings.keys() | self._options.keys()
+            for instrument_id in sorted(wanted.ids & known):
                 emit(self._step(instrument_id))
             await asyncio.sleep(self._tick_seconds)
+
+
+_MOCK_STRIKE_STEPS = {"NIFTY": 50, "BANKNIFTY": 100, "FINNIFTY": 50}
+_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+
+def _mock_symbol(name: str, expiry: date, strike: int, kind: str) -> str:
+    return f"{name}{expiry:%y}{_MONTHS[expiry.month - 1]}{expiry:%d}{strike}{kind}"
 
 
 def _bar_starts(now: datetime, timeframe: Timeframe) -> Sequence[datetime]:

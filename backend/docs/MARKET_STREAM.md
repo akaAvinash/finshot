@@ -159,6 +159,38 @@ settings refuse it with a limit below 2.
 Rules run only on quotes at most the stale limit old, with the feed `live`,
 09:15 to 15:30 IST (the mock feed, staging only, runs around the clock).
 
+## Agent pipeline (owner, advisory; contract 0.17.0)
+
+`GET /api/v1/market/owner/pipeline` and `GET /api/v1/market/owner/scanner/shortlist`.
+Off by default; served only while the stream, the scanner and the options universe
+are all on (404 otherwise, tester 403 first). Nothing here places, changes or
+suggests an order. Agents 2 to 4 report `notBuilt`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MARKET_SCANNER_OPTIONS_ENABLED` | `false` | Turns the options universe, shortlist and controller on. Needs the scanner on and `MARKET_STREAM_MAX_CONNECTIONS >= 3` (it holds one more slot). |
+| `MARKET_SCANNER_OPTION_UNDERLYINGS` | `NSE:NIFTY50,NSE:BANKNIFTY,NSE:FINNIFTY` | 1 to 5 of these three (their NFO names NIFTY, BANKNIFTY, FINNIFTY). |
+| `MARKET_SCANNER_OPTION_EXPIRIES` | `2` | Nearest expiries per underlying (1 to 4). |
+| `MARKET_SCANNER_OPTION_STRIKES_EACH_SIDE` | `10` | Strikes below and above the at-the-money strike (1 to 50). |
+| `MARKET_PIPELINE_CYCLE_SECONDS` | `10` | How often the shortlist is ranked. |
+| `MARKET_PIPELINE_SHORTLIST_SIZE` | `20` | Top contracts kept (1 to 100). |
+| `MARKET_PIPELINE_MOVE_WINDOW_SECONDS` | `60` | Window for `movePercent` (exchange time). |
+| `MARKET_PIPELINE_OI_STEP_PERCENT` | `10` | Open-interest change worth one score point. |
+| `MARKET_PIPELINE_MAX_SPREAD_BPS` | `200` | Contracts wider than this are dropped before ranking. |
+| `MARKET_PIPELINE_FRESHNESS_LIMIT_SECONDS` | `30` | Oldest quote ranked; older handoff data is `stale`. |
+| `MARKET_PIPELINE_KILL_SWITCH` / `_REASON` | `false` / none | Engaged: nothing is produced, the scanner shows `paused`. |
+
+The universe (underlyings x expiries x (2 x strikes + 1) x 2) must be at most 3,000
+contracts; a larger setting stops the server at startup, it is never trimmed. The
+default is 252. With Kite, the option chain comes from the NFO instrument list,
+downloaded once a session day (memory only), and the window re-centres when another
+strike becomes the nearest to the index price. Option ticks use full mode, which
+carries open interest. The mock feed lists synthetic weekly contracts (MOCK prices).
+
+Decision log: one line per published handoff, per status change and per kill-switch
+change. A skipped cycle is logged once per reason, not every cycle, so a quiet night
+cannot push the useful lines out of the 200-line log.
+
 ## Staging test steps (for wiring the chart)
 
 Needs the owner's go-ahead to deploy, and an ingress change: the Next.js proxy does

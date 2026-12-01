@@ -133,6 +133,8 @@ class Recorder:
             return httpx.Response(self.status, json={"status": "error"})
         if request.url.path == "/instruments/NSE":
             return httpx.Response(200, text=INSTRUMENTS_CSV)
+        if request.url.path == "/instruments/NFO":
+            return httpx.Response(200, text=NFO_CSV)
         return httpx.Response(200, json=self.history)
 
 
@@ -256,3 +258,51 @@ def test_full_equity_packets_carry_the_top_of_the_depth() -> None:
     assert (empty.best_bid, empty.best_ask) == (None, None)  # empty book
     (quote_mode,) = parse_ticker_frame(frame(equity_packet(False)))
     assert (quote_mode.best_bid, quote_mode.best_ask) == (None, None)
+
+
+NFO_TOKEN = 40_000 * 256 + 2  # segment byte 2 = NFO
+NFO_CSV = (
+    "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,"
+    "tick_size,lot_size,instrument_type,segment,exchange\n"
+    f"{NFO_TOKEN},1,NIFTY26DEC24500CE,NIFTY,0,2026-12-08,24500,0.05,75,CE,NFO-OPT,NFO\n"
+    "10000258,2,NIFTY26DECFUT,NIFTY,0,2026-12-29,0,0.1,75,FUT,NFO-FUT,NFO\n"
+)
+
+
+def option_packet(oi: int) -> bytes:
+    quote = [NFO_TOKEN, 10350, 75, 10300, 150_000, 1, 2, 9000, 11000, 8900, 9500]
+    extra = struct.pack(">5I", STAMP - 1, oi, oi, oi, STAMP)
+    return struct.pack(">11I", *quote) + extra + b"\x00" * 120
+
+
+def test_full_option_packets_carry_open_interest_and_equities_do_not() -> None:
+    (option,) = parse_ticker_frame(frame(option_packet(1_234_500)))
+    assert option.oi == 1_234_500 and option.price == 103.5
+    (equity,) = parse_ticker_frame(frame(equity_packet()))
+    assert equity.oi is None
+
+
+async def test_option_chain_downloads_once_a_day_and_makes_tokens_subscribable(
+    tmp_path: Path,
+) -> None:
+    recorder = Recorder()
+    source = kite_source(tmp_path, recorder)
+    contracts = await source.option_chain(frozenset({"NIFTY"}))
+    assert [c.instrument_id for c in contracts] == ["NFO:NIFTY26DEC24500CE"]
+    await source.option_chain(frozenset({"NIFTY"}))
+    paths = [r.url.path for r in recorder.requests]
+    assert paths.count("/instruments/NFO") == 1
+    assert source._token_of("NFO:NIFTY26DEC24500CE") == NFO_TOKEN
+    (raw,) = parse_ticker_frame(frame(option_packet(900)))
+    tick = source._to_tick(raw)
+    assert tick is not None and tick.instrument_id == "NFO:NIFTY26DEC24500CE" and tick.oi == 900
+    # The daily NSE catalog refresh keeps the option tokens.
+    source._tokens_day = None
+    await source.has_instrument("NSE:RELIANCE")
+    assert source._to_tick(raw) is not None
+
+
+async def test_an_empty_option_list_is_unavailable(tmp_path: Path) -> None:
+    source = kite_source(tmp_path, Recorder())
+    with pytest.raises(SourceUnavailableError):
+        await source.option_chain(frozenset({"BANKNIFTY"}))

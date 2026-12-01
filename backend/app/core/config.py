@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 from pydantic import Field, PostgresDsn, RedisDsn, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from app.market.options import KITE_CONNECTION_LIMIT, OPTION_UNDERLYINGS, universe_size
+
 
 class Environment(StrEnum):
     DEVELOPMENT = "development"
@@ -199,6 +201,23 @@ class Settings(BaseSettings):
     market_scanner_spread_bps: float = Field(default=50.0, gt=0, le=10_000)
     market_scanner_spread_cooldown_seconds: int = Field(default=600, ge=1, le=86_400)
     market_scanner_max_signals: int = Field(default=1000, ge=10, le=10_000)
+    # Advisory agent pipeline (contract 0.17.0): the scanner's index-options
+    # universe, its ranked shortlist and the controller. Off by default.
+    market_scanner_options_enabled: bool = False
+    market_scanner_option_underlyings: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["NSE:NIFTY50", "NSE:BANKNIFTY", "NSE:FINNIFTY"]
+    )
+    market_scanner_option_expiries: int = Field(default=2, ge=1, le=4)
+    market_scanner_option_strikes_each_side: int = Field(default=10, ge=1, le=50)
+    market_pipeline_cycle_seconds: int = Field(default=10, ge=1, le=300)
+    market_pipeline_shortlist_size: int = Field(default=20, ge=1, le=100)
+    market_pipeline_move_window_seconds: int = Field(default=60, ge=1, le=3600)
+    market_pipeline_oi_step_percent: float = Field(default=10.0, gt=0, le=1000)
+    market_pipeline_max_spread_bps: float = Field(default=200.0, gt=0, le=10_000)
+    market_pipeline_freshness_limit_seconds: int = Field(default=30, ge=1, le=600)
+    # The controller's kill switch (server configuration only in 0.17.0).
+    market_pipeline_kill_switch: bool = False
+    market_pipeline_kill_switch_reason: str | None = Field(default=None, max_length=300)
     # Kite Connect. The access token lives in a file (mode 0600) so the daily
     # token can be replaced without a restart; KITE_API_SECRET is needed only
     # by `python -m app.market.stream.kite_session exchange`.
@@ -346,6 +365,7 @@ class Settings(BaseSettings):
         "cors_allowed_origins",
         "live_allowed_instruments",
         "market_scanner_instruments",
+        "market_scanner_option_underlyings",
         mode="before",
     )
     @classmethod
@@ -558,6 +578,40 @@ class Settings(BaseSettings):
             raise ValueError("MARKET_SCANNER_INSTRUMENTS must not repeat an id")
         if not all(re.fullmatch(r"NSE:[A-Z0-9_.&-]+", value) for value in ids):
             raise ValueError("MARKET_SCANNER_INSTRUMENTS holds a malformed instrument id")
+        return self
+
+    @model_validator(mode="after")
+    def _enforce_market_pipeline_rules(self) -> Self:
+        if not self.market_scanner_options_enabled:
+            return self
+        if not self.market_scanner_enabled:
+            raise ValueError(
+                "MARKET_SCANNER_OPTIONS_ENABLED=true needs MARKET_SCANNER_ENABLED=true"
+            )
+        if self.market_stream_max_connections < 3:
+            # The scanner and its options universe hold one slot each.
+            raise ValueError(
+                "MARKET_SCANNER_OPTIONS_ENABLED=true needs MARKET_STREAM_MAX_CONNECTIONS >= 3"
+            )
+        underlyings = self.market_scanner_option_underlyings
+        if not 1 <= len(underlyings) <= 5 or len(set(underlyings)) != len(underlyings):
+            raise ValueError("MARKET_SCANNER_OPTION_UNDERLYINGS needs 1 to 5 distinct ids")
+        unknown = sorted(set(underlyings) - set(OPTION_UNDERLYINGS))
+        if unknown:
+            raise ValueError(
+                "MARKET_SCANNER_OPTION_UNDERLYINGS supports only " + ", ".join(OPTION_UNDERLYINGS)
+            )
+        size = universe_size(
+            len(underlyings),
+            self.market_scanner_option_expiries,
+            self.market_scanner_option_strikes_each_side,
+        )
+        if size > KITE_CONNECTION_LIMIT:
+            # The contract: refuse to start, never trim the universe silently.
+            raise ValueError(
+                f"the options universe would watch {size} contracts; "
+                f"the limit is {KITE_CONNECTION_LIMIT} per connection"
+            )
         return self
 
     @model_validator(mode="after")

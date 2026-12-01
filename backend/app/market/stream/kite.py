@@ -32,6 +32,7 @@ from pydantic import SecretStr, ValidationError
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
+from app.market.options import OptionContract, parse_nfo_options
 from app.market.owner import (
     CatalogEntry,
     build_catalog,
@@ -86,6 +87,7 @@ _INTERVALS: dict[Timeframe, str] = {
     "1D": "day",
 }
 
+_SEGMENT_NFO = 2
 _SEGMENT_CDS = 3
 _SEGMENT_BCD = 6
 _SEGMENT_INDICES = 9
@@ -103,6 +105,7 @@ class RawTick:
     exchange_time: datetime | None
     best_bid: float | None = None
     best_ask: float | None = None
+    oi: int | None = None
 
 
 def _u32(packet: bytes, start: int) -> int:
@@ -187,6 +190,8 @@ def _parse_packet(packet: bytes) -> RawTick | None:
             exchange_time=_epoch(_u32(packet, 60)) if length == 184 else None,
             best_bid=_depth_price(packet, _DEPTH_START, div) if length == 184 else None,
             best_ask=_depth_price(packet, _DEPTH_START + 60, div) if length == 184 else None,
+            # Open interest (bytes 48-52) is meaningful for NFO contracts only.
+            oi=_u32(packet, 48) if length == 184 and token & 0xFF == _SEGMENT_NFO else None,
         )
     return None
 
@@ -249,6 +254,10 @@ class KiteTickSource:
         self._catalog_by_id: dict[str, CatalogEntry] = {}
         self._ids_by_token: dict[int, str] = {}
         self._tokens_day: date | None = None
+        # NFO index options, downloaded once a day when the pipeline asks.
+        self._option_tokens: dict[str, int] = {}
+        self._options: list[OptionContract] = []
+        self._options_key: tuple[date, frozenset[str]] | None = None
         self._index_ids = {"NSE:NIFTY50", "NSE:BANKNIFTY", "NSE:FINNIFTY", "NSE:INDIAVIX"}
         self._history_cache: dict[tuple[str, Timeframe], tuple[float, list[MarketCandle]]] = {}
         self._cache_seconds = history_cache_seconds
@@ -330,8 +339,33 @@ class KiteTickSource:
         if not tokens:
             raise SourceUnavailableError("no instruments resolved")
         self._tokens = tokens
-        self._ids_by_token = {token: instrument_id for instrument_id, token in tokens.items()}
+        self._index_tokens_rebuilt()
         self._tokens_day = today
+
+    def _index_tokens_rebuilt(self) -> None:
+        both = {**self._tokens, **self._option_tokens}
+        self._ids_by_token = {token: instrument_id for instrument_id, token in both.items()}
+
+    async def option_chain(self, names: frozenset[str]) -> list[OptionContract]:
+        """The NFO options of the named underlyings, from Kite's NFO
+        instrument list (downloaded at most once a day per name set, memory
+        only). Their tokens become subscribable."""
+        await self._resolve_tokens()
+        key = (session_day(self._clock()), names)
+        if self._options_key == key:
+            return self._options
+        response = await self._get("/instruments/NFO")
+        options = parse_nfo_options(response.text, names)
+        if not options:
+            raise SourceUnavailableError("no options resolved")
+        self._options = options
+        self._option_tokens = {c.instrument_id: c.token for c in options}
+        self._index_tokens_rebuilt()
+        self._options_key = key
+        return options
+
+    def _token_of(self, instrument_id: str) -> int | None:
+        return self._tokens.get(instrument_id) or self._option_tokens.get(instrument_id)
 
     # ------------------------------------------------------- owner reads
 
@@ -423,6 +457,7 @@ class KiteTickSource:
             exchange_time=raw.exchange_time or self._clock(),
             best_bid=raw.best_bid,
             best_ask=raw.best_ask,
+            oi=raw.oi,
         )
 
     async def run(
@@ -449,7 +484,7 @@ class KiteTickSource:
                 nonlocal subscribed
                 while True:
                     wanted.changed.clear()
-                    target = {self._tokens[i] for i in wanted.ids if i in self._tokens}
+                    target = {token for i in wanted.ids if (token := self._token_of(i)) is not None}
                     added, removed = sorted(target - subscribed), sorted(subscribed - target)
                     if removed:
                         await ws.send(json.dumps({"a": "unsubscribe", "v": removed}))

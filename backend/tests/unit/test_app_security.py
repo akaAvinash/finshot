@@ -232,6 +232,8 @@ def test_no_order_routes_exist(client: TestClient) -> None:
         "/api/v1/market/owner/instruments",
         "/api/v1/market/owner/scanner",
         "/api/v1/market/owner/scanner/signals",
+        "/api/v1/market/owner/scanner/shortlist",
+        "/api/v1/market/owner/pipeline",
         "/api/v1/brokers/preview",
         "/api/v1/brokers/preview/{provider}/actions",
         "/api/v1/broker-connections",

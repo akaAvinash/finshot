@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tradeo API Proposal
-  version: 0.16.0
+  version: 0.17.0
   description: |
     Proposed contract for Phase 2 market data (read-only), Phase A
     authentication, the demo broker workspace (no real broker access),
@@ -260,6 +260,89 @@ tags:
       follows `nextCursor` until it reaches a known `id` or the last page,
       so a burst larger than one page is not missed. Merge by `id`. When
       `runId` changes, drop the signals held from the earlier run.
+  - name: Agent pipeline
+    description: |
+      Owner-only, **advisory** pipeline of agents over the owner's live
+      Zerodha feed, watched by a controller. Version 0.17.0 builds the first
+      agent (Market Scanner, options universe) and the controller; the other
+      agents are listed with status `notBuilt`.
+
+      ```
+      1 market-scanner -> 2 market-trend -> 3 options-selector -> 4 execution-signal
+                    \______________ 5 controller ______________/
+      ```
+
+      **Advisory only.** No agent places, modifies or cancels an order, and
+      no operation here accepts a write. `execution-signal`, when built,
+      only displays levels; acting on one needs the separate live-trading
+      design and the owner's explicit approval.
+
+      **Enabling and access.** Off by default. Served only while the owner
+      market feed, the market scanner and the options universe are all
+      enabled on the server; otherwise every caller except a tester gets
+      `404 NOT_FOUND`. Access and the order of checks are those of
+      `getOwnerScannerStatus`.
+
+      **Handoff envelope** (`AgentHandoff`). Every agent's output carries
+      the same envelope: `producedAt` (server time it was produced),
+      `dataAsOf` (exchange time of the data it describes), `dataAgeMs`
+      (`producedAt - dataAsOf`, floored at 0), `feedStatus` at production,
+      `status`, plain-words `reasons`, and the ids of the upstream handoffs
+      it used (`inputs`). A downstream agent reads only the latest handoff
+      of its upstream agent, and only while that handoff's status is `ok`.
+
+      **Controller rules.** The controller computes each agent's `status`
+      at read time; the first that applies wins:
+      1. `notBuilt`: the agent does not exist yet in this version.
+      2. `paused`: the kill switch is engaged.
+      3. `blocked`: the feed status is not `live`, or an upstream agent is
+         not `ok`. `reasons` says which.
+      4. `stale`: the agent has not produced a handoff yet, or its latest
+         handoff's data is older than `freshnessLimitSeconds` at `asOf`
+         (`asOf - dataAsOf`), or it was produced more than three cycles
+         ago (`asOf - producedAt > 3 * cycleSeconds`).
+      5. `ok` otherwise.
+
+      **Kill switch.** In this version it is server configuration only
+      (shown read-only, with its reason and since when). While engaged,
+      every agent is `paused` and produces nothing. An operation to switch
+      it is a later contract.
+
+      **Decision log.** The controller appends one line for each handoff
+      it publishes, each cycle an agent skips (with the reason), each change
+      of an agent's status, and each kill-switch change. Memory only, the
+      newest 200 lines; a restart clears it with a new `runId`.
+
+      **Market Scanner, options universe.** For each configured underlying
+      (default NIFTY 50, NIFTY BANK and NIFTY FIN SERVICE), the scanner
+      watches the NFO options of the nearest `expiriesPerUnderlying`
+      (default 2) expiries with strikes from `strikesEachSide` (default 10)
+      below to the same number above the at-the-money strike, calls and
+      puts. The at-the-money strike is the listed strike nearest the
+      underlying's last price; the window re-centres (and the subscription
+      changes) when another strike becomes nearest. The universe stays below
+      the Zerodha limit of 3,000 instruments per connection.
+
+      **Shortlist.** Every `cycleSeconds` (default 10) the scanner ranks the
+      contracts and publishes the top `shortlistSize` (default 20). A
+      contract is ranked only when its own quote is at most
+      `freshnessLimitSeconds` old and has a last price above 0. Its score
+      is the sum of three capped parts, each in 0 to 3:
+      - `min(|movePercent| / fastMovePercent, 3)`, where `movePercent` is
+        the price change over the last `moveWindowSeconds` (default 60) of
+        exchange time and `fastMovePercent` is the scanner rule setting
+        (default 1.0);
+      - `min(|oiChangePercent| / oiStepPercent, 3)`, where `oiChangePercent`
+        is the change in open interest since the scanner first saw the
+        contract today (`oiBaseAt`) and `oiStepPercent` defaults to 10;
+      - `min(|changePercent| / priceMoveStepPercent, 3)`, the change from
+        the previous close over the scanner rule step (default 2.0).
+      Contracts with a score of 0 are left out. Ties keep instrument id
+      order. A contract whose spread is wider than `maxSpreadBps` (default
+      200) is still ranked, with the reason `WIDE_SPREAD`. `reasons` lists
+      every part above 0 (`FAST_MOVE`, `OI_CHANGE`, `PRICE_MOVE`) and
+      `WIDE_SPREAD`. A handoff's `dataAsOf` is the exchange time of the
+      newest quote among the underlyings.
   - name: Alerts
     description: |
       A durable, per-user alert inbox. The server records an alert when
@@ -962,6 +1045,74 @@ paths:
           $ref: '#/components/responses/OwnerMarketForbidden'
         '404':
           $ref: '#/components/responses/OwnerScannerDisabled'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/market/owner/pipeline:
+    get:
+      operationId: getOwnerAgentPipeline
+      tags: [Agent pipeline]
+      summary: Read the advisory agent pipeline and its controller
+      description: |
+        Owner-only, read-only and advisory. Returns each agent's latest
+        handoff envelope (without its payload) and status, in pipeline
+        order, and the controller's kill switch, freshness limit and newest
+        decision-log lines. See the Agent pipeline tag for the rules.
+
+        **Access and order of checks** as `getOwnerScannerStatus`.
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The pipeline state.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerAgentPipeline'
+        '401':
+          $ref: '#/components/responses/OwnerMarketUnauthenticated'
+        '403':
+          $ref: '#/components/responses/OwnerMarketForbidden'
+        '404':
+          $ref: '#/components/responses/OwnerPipelineDisabled'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/market/owner/scanner/shortlist:
+    get:
+      operationId: getOwnerScannerShortlist
+      tags: [Agent pipeline]
+      summary: Read the Market Scanner's latest options shortlist
+      description: |
+        Owner-only, read-only and advisory. Returns the Market Scanner's
+        latest handoff with its payload: the watched options universe and
+        the ranked shortlist. Before the first cycle, `handoff.producedAt`
+        is null and `items` is empty.
+
+        **Access and order of checks** as `getOwnerScannerStatus`.
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The latest shortlist.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerScannerShortlist'
+        '401':
+          $ref: '#/components/responses/OwnerMarketUnauthenticated'
+        '403':
+          $ref: '#/components/responses/OwnerMarketForbidden'
+        '404':
+          $ref: '#/components/responses/OwnerPipelineDisabled'
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/market/instruments:
@@ -5273,6 +5424,309 @@ components:
           minLength: 1
           maxLength: 128
           description: Null on the last page.
+    PipelineAgentId:
+      enum: [market-scanner, market-trend, options-selector, execution-signal]
+    AgentHandoffStatus:
+      enum: [ok, stale, blocked, paused, notBuilt]
+    AgentHandoff:
+      type: object
+      additionalProperties: false
+      description: The envelope every agent output carries; see the Agent pipeline tag.
+      required: [id, agent, status, producedAt, dataAsOf, dataAgeMs, feedStatus, reasons, inputs]
+      properties:
+        id:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 64
+          description: Null until the agent has produced a handoff in this run.
+        agent:
+          $ref: '#/components/schemas/PipelineAgentId'
+        status:
+          $ref: '#/components/schemas/AgentHandoffStatus'
+        producedAt:
+          type: [string, 'null']
+          format: date-time
+        dataAsOf:
+          type: [string, 'null']
+          format: date-time
+        dataAgeMs:
+          type: [integer, 'null']
+          minimum: 0
+        feedStatus:
+          $ref: '#/components/schemas/OwnerScannerFeedStatus'
+          description: At production; the current feed status when nothing was produced yet.
+        reasons:
+          type: array
+          maxItems: 10
+          items:
+            type: string
+            minLength: 1
+            maxLength: 300
+        inputs:
+          type: array
+          maxItems: 10
+          description: Ids of the upstream handoffs this one used.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+    PipelineDecision:
+      type: object
+      additionalProperties: false
+      required: [at, agent, decision, handoffId, reason]
+      properties:
+        at:
+          type: string
+          format: date-time
+        agent:
+          enum: [market-scanner, market-trend, options-selector, execution-signal, controller]
+        decision:
+          enum: [published, skipped, statusChanged, killSwitchOn, killSwitchOff]
+        handoffId:
+          type: [string, 'null']
+          maxLength: 64
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 300
+    OwnerAgentPipeline:
+      type: object
+      additionalProperties: false
+      required: [source, role, runId, asOf, feedStatus, agents, controller]
+      properties:
+        source:
+          const: market
+        role:
+          const: advisory
+        runId:
+          type: string
+          minLength: 1
+          maxLength: 64
+        asOf:
+          type: string
+          format: date-time
+        feedStatus:
+          $ref: '#/components/schemas/OwnerScannerFeedStatus'
+        agents:
+          type: array
+          minItems: 4
+          maxItems: 4
+          description: In pipeline order.
+          items:
+            $ref: '#/components/schemas/AgentHandoff'
+        controller:
+          type: object
+          additionalProperties: false
+          required: [killSwitch, freshnessLimitSeconds, cycleSeconds, decisions]
+          properties:
+            killSwitch:
+              type: object
+              additionalProperties: false
+              required: [engaged, reason, since]
+              properties:
+                engaged:
+                  type: boolean
+                reason:
+                  type: [string, 'null']
+                  maxLength: 300
+                since:
+                  type: [string, 'null']
+                  format: date-time
+                  description: When this run first saw the current state.
+            freshnessLimitSeconds:
+              type: integer
+              minimum: 1
+              maximum: 600
+            cycleSeconds:
+              type: integer
+              minimum: 1
+              maximum: 300
+            decisions:
+              type: array
+              maxItems: 50
+              description: Newest first.
+              items:
+                $ref: '#/components/schemas/PipelineDecision'
+    OptionInstrumentId:
+      type: string
+      pattern: '^NFO:[A-Z0-9]+$'
+      examples: ['NFO:NIFTY25DEC24500CE']
+    ScannerOptionsUniverse:
+      type: object
+      additionalProperties: false
+      required: [expiriesPerUnderlying, strikesEachSide, contractCount, underlyings]
+      properties:
+        expiriesPerUnderlying:
+          type: integer
+          minimum: 1
+          maximum: 4
+        strikesEachSide:
+          type: integer
+          minimum: 1
+          maximum: 50
+        contractCount:
+          type: integer
+          minimum: 0
+          maximum: 3000
+        underlyings:
+          type: array
+          minItems: 1
+          maxItems: 5
+          items:
+            type: object
+            additionalProperties: false
+            required: [instrumentId, name, lastPrice, atmStrike, expiries]
+            properties:
+              instrumentId:
+                $ref: '#/components/schemas/InstrumentId'
+              name:
+                type: string
+                minLength: 1
+                description: The option underlying name, for example NIFTY.
+              lastPrice:
+                type: [number, 'null']
+                exclusiveMinimum: 0
+              atmStrike:
+                type: [number, 'null']
+                exclusiveMinimum: 0
+              expiries:
+                type: array
+                maxItems: 4
+                items:
+                  type: string
+                  format: date
+    ShortlistItem:
+      type: object
+      additionalProperties: false
+      required:
+        [rank, instrumentId, underlying, expiry, strike, optionType, score, reasons, lastPrice, bestBid, bestAsk, spreadBps, volume, oi, oiChangePercent, oiBaseAt, changePercent, movePercent, quoteTimestamp, dataAgeMs]
+      properties:
+        rank:
+          type: integer
+          minimum: 1
+        instrumentId:
+          $ref: '#/components/schemas/OptionInstrumentId'
+        underlying:
+          type: string
+          minLength: 1
+        expiry:
+          type: string
+          format: date
+        strike:
+          type: number
+          exclusiveMinimum: 0
+        optionType:
+          enum: [CE, PE]
+        score:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 9
+        reasons:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, text]
+            properties:
+              code:
+                enum: [FAST_MOVE, OI_CHANGE, PRICE_MOVE, WIDE_SPREAD]
+              text:
+                type: string
+                minLength: 1
+                maxLength: 300
+        lastPrice:
+          type: number
+          exclusiveMinimum: 0
+        bestBid:
+          type: [number, 'null']
+          exclusiveMinimum: 0
+        bestAsk:
+          type: [number, 'null']
+          exclusiveMinimum: 0
+        spreadBps:
+          type: [number, 'null']
+          minimum: 0
+          description: Null unless both bid and ask are present.
+        volume:
+          type: [integer, 'null']
+          minimum: 0
+        oi:
+          type: [integer, 'null']
+          minimum: 0
+        oiChangePercent:
+          type: [number, 'null']
+          description: Null when the base open interest is 0 or unknown.
+        oiBaseAt:
+          type: [string, 'null']
+          format: date-time
+          description: Exchange time of the quote whose open interest is the base.
+        changePercent:
+          type: number
+          description: From the previous close.
+        movePercent:
+          type: number
+          description: Over the last `moveWindowSeconds` of exchange time.
+        quoteTimestamp:
+          type: string
+          format: date-time
+        dataAgeMs:
+          type: integer
+          minimum: 0
+          description: "`producedAt` of the handoff minus `quoteTimestamp`, floored at 0."
+    OwnerScannerShortlist:
+      type: object
+      additionalProperties: false
+      required: [source, role, runId, handoff, settings, universe, items]
+      properties:
+        source:
+          const: market
+        role:
+          const: advisory
+        runId:
+          type: string
+          minLength: 1
+          maxLength: 64
+        handoff:
+          $ref: '#/components/schemas/AgentHandoff'
+        settings:
+          type: object
+          additionalProperties: false
+          required: [cycleSeconds, shortlistSize, moveWindowSeconds, fastMovePercent, oiStepPercent, priceMoveStepPercent, maxSpreadBps, freshnessLimitSeconds]
+          properties:
+            cycleSeconds:
+              type: integer
+              minimum: 1
+            shortlistSize:
+              type: integer
+              minimum: 1
+              maximum: 100
+            moveWindowSeconds:
+              type: integer
+              minimum: 1
+            fastMovePercent:
+              type: number
+              exclusiveMinimum: 0
+            oiStepPercent:
+              type: number
+              exclusiveMinimum: 0
+            priceMoveStepPercent:
+              type: number
+              exclusiveMinimum: 0
+            maxSpreadBps:
+              type: number
+              exclusiveMinimum: 0
+            freshnessLimitSeconds:
+              type: integer
+              minimum: 1
+        universe:
+          $ref: '#/components/schemas/ScannerOptionsUniverse'
+        items:
+          type: array
+          maxItems: 100
+          description: Ranked, best first; the payload of `handoff`.
+          items:
+            $ref: '#/components/schemas/ShortlistItem'
     OwnerMarketError:
       type: object
       required: [code, message, requestId]
@@ -7088,6 +7542,15 @@ components:
             $ref: '#/components/schemas/OwnerMarketError'
     OwnerScannerDisabled:
       description: The owner market feed or the market scanner is not enabled on this server.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OwnerMarketError'
+    OwnerPipelineDisabled:
+      description: The owner market feed, the market scanner or its options universe is not enabled on this server.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/XRequestId'

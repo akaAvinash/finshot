@@ -104,6 +104,10 @@ class OwnerQuote(InstrumentQuote):
     """A quote with the exchange timestamp it was struck at (owner routes)."""
 
     as_of: UtcDateTime
+    # Best bid and ask from the broker's market depth (contract 0.15.1); None when
+    # the broker sends none (an index, an empty book).
+    best_bid: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = None
+    best_ask: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = None
 
 
 class OwnerQuotes(_Wire):

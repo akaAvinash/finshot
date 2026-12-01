@@ -125,6 +125,16 @@ def exchange_time(row: Mapping[str, Any]) -> datetime | None:
     return None
 
 
+def _best_depth_price(row: Mapping[str, Any], side: str) -> float | None:
+    """The top-of-book price on one side of the broker's depth, or None when the row
+    carries none or it is not a usable positive number."""
+    try:
+        price = float(row["depth"][side][0]["price"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    return price if price > 0 and price == price and price != float("inf") else None
+
+
 def quote_from_row(entry: CatalogEntry, row: Mapping[str, Any]) -> OwnerQuote | None:
     """One broker quote to the contract's OwnerQuote. A row without a usable
     price (no trade yet) or exchange timestamp, or one that fails the quote
@@ -150,7 +160,12 @@ def quote_from_row(entry: CatalogEntry, row: Mapping[str, Any]) -> OwnerQuote | 
             exchange_time=stamp,
         )
         quote = quote_from_tick(tick)
-        return OwnerQuote(**quote.model_dump(), as_of=stamp)
+        return OwnerQuote(
+            **quote.model_dump(),
+            as_of=stamp,
+            best_bid=_best_depth_price(row, "buy"),
+            best_ask=_best_depth_price(row, "sell"),
+        )
     except (KeyError, TypeError, ValueError, ValidationError):
         return None
 

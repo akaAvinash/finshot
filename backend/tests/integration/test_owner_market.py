@@ -86,6 +86,7 @@ def test_owner_gets_batched_quotes_and_unknown_ids(
     assert (
         body["quotes"][0]["asOf"] == "2026-11-27T05:59:58Z" and body["session"]["status"] == "open"
     )
+    assert (body["quotes"][0]["bestBid"], body["quotes"][0]["bestAsk"]) == (1382.55, 1382.65)
     assert source.calls == 1  # one batch, one source call
     assert response.headers["X-Request-ID"]
 

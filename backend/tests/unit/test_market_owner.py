@@ -49,6 +49,10 @@ def quote_row(price: float = 1382.6, volume: int = 1000) -> dict[str, Any]:
         "volume": volume,
         "timestamp": "2026-11-27 11:29:58",
         "ohlc": {"open": 1370.0, "high": 1390.0, "low": 1365.0, "close": 1375.0},
+        "depth": {
+            "buy": [{"price": 1382.55, "quantity": 10, "orders": 2}],
+            "sell": [{"price": 1382.65, "quantity": 12, "orders": 3}],
+        },
     }
 
 
@@ -92,6 +96,18 @@ def test_quote_maps_prices_exchange_time_and_trend() -> None:
     assert quote.as_of == datetime(2026, 11, 27, 5, 59, 58, tzinfo=UTC)
     index = quote_from_row(catalog["NSE:NIFTY50"], quote_row())
     assert index is not None and index.volume is None
+
+
+def test_quote_carries_the_best_bid_and_ask_from_the_depth_when_there_is_one() -> None:
+    catalog = {e.instrument.id: e for e in build_catalog(CSV_TEXT, _CANONICAL_IDS)}
+    quote = quote_from_row(catalog["NSE:RELIANCE"], quote_row())
+    assert quote is not None and (quote.best_bid, quote.best_ask) == (1382.55, 1382.65)
+    empty = quote_row() | {"depth": {"buy": [], "sell": [{"price": 0}]}}
+    bare = quote_from_row(catalog["NSE:RELIANCE"], empty)
+    assert bare is not None and (bare.best_bid, bare.best_ask) == (None, None)
+    missing = {k: v for k, v in quote_row().items() if k != "depth"}
+    absent = quote_from_row(catalog["NSE:RELIANCE"], missing)
+    assert absent is not None and absent.best_bid is None
 
 
 @pytest.mark.parametrize(

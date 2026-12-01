@@ -1,15 +1,14 @@
 "use client";
 
-import { Radar } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Status } from "@/components/ui/status";
 import { formatAgentTime, severityLabels } from "@/lib/agents";
 import type { OwnerScannerFeedStatus, OwnerScannerSignal, OwnerScannerSnapshot } from "@/lib/api/owner-scanner-client";
 import { ownerInstrument } from "@/lib/market/owner-instruments";
-import { useOwnerScanner } from "./use-owner-scanner";
+import type { ScannerView } from "./use-owner-scanner";
 
 const feedLabels = {
   live: "Live",
@@ -31,7 +30,7 @@ const ruleLabels = {
 const quoteLabels = { fresh: "Fresh", stale: "Stale", noData: "No quote yet", unknown: "Unknown instrument" };
 const signalsPerPage = 25;
 
-function DataAge({ at, now }: { at: string; now: number }) {
+export function DataAge({ at, now }: { at: string; now: number }) {
   const seconds = Math.max(0, Math.floor((now - Date.parse(at)) / 1000));
   let age = `${seconds} s ago`;
   if (seconds >= 86400) age = `${Math.floor(seconds / 86400)} d ago`;
@@ -72,14 +71,9 @@ function SignalRow({ signal, now }: { signal: OwnerScannerSignal; now: number })
   </li>;
 }
 
-function ScannerReadout({ snapshot }: { snapshot: OwnerScannerSnapshot }) {
+function ScannerReadout({ snapshot, now }: { snapshot: OwnerScannerSnapshot; now: number }) {
   const { status, signals } = snapshot;
-  const [now, setNow] = useState(() => Date.now());
   const [shown, setShown] = useState(signalsPerPage);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   return <>
     <section aria-label="Market scanner status" className="space-y-2 rounded-lg border border-border bg-surface-raised/35 p-3">
@@ -124,20 +118,12 @@ function ScannerReadout({ snapshot }: { snapshot: OwnerScannerSnapshot }) {
   </>;
 }
 
-export function LiveMarketScanner() {
-  const view = useOwnerScanner();
-  if (view.kind === "hidden") return null;
-
+export function ScannerDetails({ view, now }: { view: ScannerView; now: number }) {
   return <Card aria-labelledby="live-market-scanner" className="space-y-4 p-4 sm:p-5">
-    <header className="flex flex-wrap items-center justify-between gap-2">
-      <h2 id="live-market-scanner" className="flex items-center gap-2 font-semibold">
-        <Radar aria-hidden className="size-4 text-accent-foreground" /> Live Market Scanner
-      </h2>
-      <Status tone="accent">Advisory only</Status>
-    </header>
+    <h2 id="live-market-scanner" className="font-semibold">Scanner details</h2>
     {view.kind === "loading" && <p role="status" className="text-sm text-muted-foreground">Loading scanner…</p>}
     {view.kind === "disabled" && <p role="status" className="text-sm text-muted-foreground">Market scanner is not enabled.</p>}
     {view.kind === "error" && <p role="alert" className="text-sm text-negative">{view.message}</p>}
-    {view.kind === "ready" && <ScannerReadout key={view.snapshot.status.runId} snapshot={view.snapshot} />}
+    {view.kind === "ready" && <ScannerReadout key={view.snapshot.status.runId} snapshot={view.snapshot} now={now} />}
   </Card>;
 }

@@ -277,7 +277,8 @@ test("shows read-only agent health and pages server events without enabling comm
   await page.goto("/agents");
   const health = page.getByRole("region", { name: "Agent health" });
   await expect(health).toContainText("Degraded");
-  await expect(page.getByRole("region", { name: "Live Market Scanner" })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Advisory agent pipeline" })).toHaveCount(0);
+  await expect(page.getByRole("note")).toHaveCount(0);
   await expect(health).toContainText("The latest evaluated data is stale.");
   await expect(page.getByText("A large move was observed in the demo replay.")).toBeVisible();
   await page.getByRole("button", { name: "Older events" }).click();
@@ -290,7 +291,7 @@ test("shows read-only agent health and pages server events without enabling comm
   expect((await context.request.get("/api/v1/market/owner/scanner")).status()).toBe(403);
 });
 
-test("shows owner scanner status and signals separately from paper activity", async ({ page, context }) => {
+test("shows the owner advisory pipeline with responsive connections and read-only scanner details", async ({ page, context }) => {
   const api = "/api/v1/market/owner/scanner";
   await signInStaging(page, "/agents", "98765 43227");
   await page.setViewportSize({ width: 390, height: 844 });
@@ -303,11 +304,26 @@ test("shows owner scanner status and signals separately from paper activity", as
   expect((await context.request.post(`${api}/signals`)).status()).toBe(405);
 
   await page.goto("/agents");
-  const scanner = page.getByRole("region", { name: "Live Market Scanner" });
+  const scanner = page.getByRole("region", { name: "Scanner details" });
   await expect(scanner.getByText("Market scanner is not enabled.")).toBeVisible();
   await page.route(`**${api}`, (route) => route.fulfill({ json: scannerStatus("run-1", "tokenExpired") }));
   await page.route(`**${api}/signals?*`, (route) => route.fulfill({ json: scannerPage([ruleSignal(1)]) }));
   await page.reload();
+
+  const pipeline = page.getByRole("region", { name: "Advisory agent pipeline" });
+  const banner = page.getByRole("note");
+  await expect(banner).toHaveText("Advisory only, no orders are placed");
+  await expect(pipeline.getByRole("heading", { level: 3 })).toHaveText([
+    "1. Market Scanner", "2. Market Trend", "3. Options Selector", "4. Execution Signal", "5. Controller",
+  ]);
+  await expect(pipeline.getByText("Not built yet", { exact: true })).toHaveCount(4);
+  const firstStage = pipeline.getByRole("region", { name: "1. Market Scanner" });
+  const secondStage = pipeline.getByRole("region", { name: "2. Market Trend" });
+  const lastStage = pipeline.getByRole("region", { name: "5. Controller" });
+  await expect(firstStage.getByText("Token expired")).toBeVisible();
+  await expect(page.getByRole("main").getByRole("button", { name: /buy|sell|order/i })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Advisory activity" })).toHaveCount(0);
+  expect((await secondStage.boundingBox())!.y).toBeGreaterThan((await firstStage.boundingBox())!.y);
 
   const signals = scanner.getByRole("region", { name: "Scanner signals" });
   await expect(signals.getByText(ruleSignal(1).reason, { exact: true })).toBeVisible();
@@ -316,7 +332,17 @@ test("shows owner scanner status and signals separately from paper activity", as
   await expect(scanner.getByRole("region", { name: "Watched instruments" })).toContainText("NSE:SBIN");
   await scanner.getByText("Scanner rules", { exact: true }).click();
   await expect(scanner.getByText("Checks spreads of at least 50 bps.")).toBeVisible();
-  await expect(page.getByRole("region", { name: "Advisory activity" })).toContainText("A large move was observed in the demo replay.");
   await expect(scanner).not.toContainText("demo replay");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  await expect.poll(async () => Math.round((await banner.boundingBox())!.y)).toBe(64);
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.evaluate(() => window.scrollTo(0, 0));
+  const [first, second, controller, pipelineBox] = await Promise.all([
+    firstStage.boundingBox(), secondStage.boundingBox(), lastStage.boundingBox(), pipeline.boundingBox(),
+  ]);
+  expect(first?.y).toBe(second?.y);
+  expect(controller?.y).toBeGreaterThan(first!.y + first!.height);
+  expect(controller?.width).toBe(pipelineBox?.width);
 });

@@ -1,6 +1,6 @@
 import { act, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LiveMarketScanner } from "@/components/agents/live-market-scanner";
+import { OwnerAgentPipeline } from "@/components/agents/owner-agent-pipeline";
 import { feedSignal, ruleSignal, scannerFixtureNow, scannerPage, scannerStatus } from "../fixtures/owner-scanner";
 
 const router = vi.hoisted(() => ({ replace: vi.fn() }));
@@ -19,7 +19,7 @@ function mockScanner(handler: (url: URL) => Response) {
 }
 
 async function mount() {
-  await act(async () => { render(<LiveMarketScanner />); });
+  await act(async () => { render(<OwnerAgentPipeline />); });
 }
 
 async function advance(ms = 5000) {
@@ -39,6 +39,27 @@ afterEach(() => {
 });
 
 describe("Live Market Scanner", () => {
+  it("renders the five pipeline stages in order and reserves activity for the scanner", async () => {
+    const fetch = mockScanner(({ pathname }) => ok(pathname === statusPath ? scannerStatus() : scannerPage()));
+    await mount();
+    const pipeline = within(screen.getByRole("region", { name: "Advisory agent pipeline" }));
+    expect(pipeline.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent)).toEqual([
+      "1. Market Scanner", "2. Market Trend", "3. Options Selector", "4. Execution Signal", "5. Controller",
+    ]);
+    expect(screen.getByRole("note")).toHaveTextContent("Advisory only, no orders are placed");
+    const scanner = within(pipeline.getByRole("region", { name: "1. Market Scanner" }));
+    expect(scanner.getByText("Running")).toBeVisible();
+    expect(scanner.getByText("12 s ago")).toHaveAttribute("datetime", "2026-12-01T04:30:00Z");
+    expect(scanner.getByText(/10:00:02 IST/)).toHaveAttribute("datetime", "2026-12-01T04:30:02Z");
+    for (const stage of pipeline.getAllByRole("region").slice(1)) {
+      expect(stage).toHaveTextContent("Disabled");
+      expect(stage).toHaveTextContent("Not built yet");
+      expect(within(stage).getAllByText("—")).toHaveLength(2);
+    }
+    expect(screen.queryByRole("button", { name: /buy|sell|order/i })).not.toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("shows severities, rule and feed events, instrument freshness, and advancing quote age", async () => {
     const fetch = mockScanner(({ pathname }) => ok(pathname === statusPath ? scannerStatus() : scannerPage([ruleSignal(2), feedSignal(1)])));
     await mount();
@@ -74,10 +95,20 @@ describe("Live Market Scanner", () => {
     mockScanner(({ pathname }) => ok(pathname === statusPath ? scannerStatus("run-1", "tokenExpired") : scannerPage()));
     await mount();
     expect(screen.getByText("Zerodha session ended")).toBeVisible();
+    expect(within(screen.getByRole("region", { name: "1. Market Scanner" })).getByText("Token expired")).toBeVisible();
     expect(screen.getByRole("link", { name: "Reconnect in Brokers" })).toHaveAttribute("href", "/brokers");
     expect(screen.getByText("Paused")).toBeVisible();
     expect(signalList().getByText("No signals in this scanner run.")).toBeVisible();
   });
+
+  it.each([["closed", "Idle"], ["stale", "Stale"], ["disconnected", "Stale"]] as const)(
+    "uses the %s feed state for the scanner stage status",
+    async (feed, label) => {
+      mockScanner(({ pathname }) => ok(pathname === statusPath ? scannerStatus("run-1", feed) : scannerPage()));
+      await mount();
+      expect(within(screen.getByRole("region", { name: "1. Market Scanner" })).getByText(label)).toBeVisible();
+    },
+  );
 
   it("catches up across two pages, merges by ID, and drops older-run signals on restart", async () => {
     let runId = "run-1";
@@ -142,6 +173,7 @@ describe("Live Market Scanner", () => {
     const fetch = mockScanner(() => fail(404, "NOT_FOUND"));
     await mount();
     expect(screen.getByText("Market scanner is not enabled.")).toBeVisible();
+    expect(within(screen.getByRole("region", { name: "1. Market Scanner" })).getByText("Disabled")).toBeVisible();
     await advance(15_000);
     expect(fetch).toHaveBeenCalledTimes(2);
   });
@@ -158,6 +190,7 @@ describe("Live Market Scanner", () => {
     mode = "server-error";
     await advance();
     expect(screen.getByRole("alert")).toHaveTextContent("Could not load the live market scanner.");
+    expect(within(screen.getByRole("region", { name: "1. Market Scanner" })).getByText("Stale")).toBeVisible();
     expect(screen.queryByRole("region", { name: "Scanner signals" })).not.toBeInTheDocument();
     expect(screen.queryByText(ruleSignal(1).reason)).not.toBeInTheDocument();
     mode = "network-error";
@@ -172,7 +205,7 @@ describe("Live Market Scanner", () => {
   it.each(["MARKET_OWNER_FORBIDDEN", "TESTER_ACCESS_DENIED"])("hides the panel after %s", async (code) => {
     mockScanner(() => fail(403, code));
     await mount();
-    expect(screen.queryByRole("region", { name: "Live Market Scanner" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Advisory agent pipeline" })).not.toBeInTheDocument();
     expect(router.replace).not.toHaveBeenCalled();
   });
 
@@ -180,6 +213,6 @@ describe("Live Market Scanner", () => {
     mockScanner(() => fail(401, "UNAUTHENTICATED"));
     await mount();
     expect(router.replace).toHaveBeenCalledWith("/login");
-    expect(screen.queryByRole("region", { name: "Live Market Scanner" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Advisory agent pipeline" })).not.toBeInTheDocument();
   });
 });

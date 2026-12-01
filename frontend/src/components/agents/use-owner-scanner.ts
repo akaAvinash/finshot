@@ -2,14 +2,14 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { refreshOwnerScanner, type OwnerScannerSnapshot } from "@/lib/api/owner-scanner-client";
+import { refreshOwnerScanner, type OwnerScannerSnapshot, type OwnerScannerStatus } from "@/lib/api/owner-scanner-client";
 import { stagingError } from "@/lib/api/staging-client";
 import { AuthError } from "@/lib/auth/browser-client";
 
-type ScannerView =
+export type ScannerView =
   | { kind: "loading" | "disabled" | "hidden" }
   | { kind: "ready"; snapshot: OwnerScannerSnapshot }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string; lastStatus?: OwnerScannerStatus };
 
 export function useOwnerScanner() {
   const router = useRouter();
@@ -52,7 +52,11 @@ export function useOwnerScanner() {
             return;
           }
         }
-        setView({ kind: "error", message: stagingError(error, "Could not load the live market scanner.") });
+        setView({
+          kind: "error",
+          message: stagingError(error, "Could not load the live market scanner."),
+          lastStatus: snapshot?.status,
+        });
       } finally {
         if (active === request) {
           request.abort();

@@ -34,7 +34,8 @@ FeedState = Literal["live", "closed", "stale", "unavailable"]
 class Tick:
     """One upstream quote for one instrument. `volume` is the cumulative
     traded volume for the day (None for an index). `exchange_time` is the
-    exchange timestamp of the quote, in UTC."""
+    exchange timestamp of the quote, in UTC. `best_bid` and `best_ask` are
+    the top of the market depth when the feed sends it."""
 
     instrument_id: str
     price: float
@@ -44,6 +45,10 @@ class Tick:
     previous_close: float
     volume: int | None
     exchange_time: datetime
+    # Best bid and ask from the market depth; None when the feed sends no
+    # depth (an index, an empty book, or a quote-mode packet).
+    best_bid: float | None = None
+    best_ask: float | None = None
 
 
 def session_open(day: date) -> datetime:

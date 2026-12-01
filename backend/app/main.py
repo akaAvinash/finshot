@@ -51,6 +51,8 @@ from app.live.service import LiveOrderService
 from app.live.simulated import SimulatedBroker
 from app.market.demo import DemoMarketDataProvider
 from app.market.provider import DisabledMarketDataProvider, MarketDataProvider
+from app.market.scanner.rules import RuleConfig
+from app.market.scanner.service import MarketScanner, ScannerConfig
 from app.market.stream.hub import MarketStreamHub
 from app.market.stream.source import MockTickSource, TickSource
 from app.paper.service import PaperService
@@ -199,6 +201,29 @@ def create_app(
                 stale_after_seconds=settings.market_stream_stale_after_seconds,
             )
             app.state.market_stream.start()
+        app.state.market_scanner = None
+        if settings.market_scanner_enabled and app.state.market_stream is not None:
+            app.state.market_scanner = MarketScanner(
+                app.state.market_stream,
+                ScannerConfig(
+                    instrument_ids=tuple(settings.market_scanner_instruments),
+                    stale_after_seconds=settings.market_scanner_stale_after_seconds,
+                    max_signals=settings.market_scanner_max_signals,
+                    rules=RuleConfig(
+                        price_move_step_percent=settings.market_scanner_price_move_step_percent,
+                        fast_move_percent=settings.market_scanner_fast_move_percent,
+                        fast_move_window_seconds=settings.market_scanner_fast_move_window_seconds,
+                        fast_move_cooldown_seconds=settings.market_scanner_fast_move_cooldown_seconds,
+                        range_break_cooldown_seconds=(
+                            settings.market_scanner_range_break_cooldown_seconds
+                        ),
+                        spread_bps=settings.market_scanner_spread_bps,
+                        spread_cooldown_seconds=settings.market_scanner_spread_cooldown_seconds,
+                    ),
+                ),
+                clock=clock,
+            )
+            app.state.market_scanner.start()
         if settings.retention_worker_enabled:
             workers.append(
                 asyncio.create_task(
@@ -255,6 +280,8 @@ def create_app(
         try:
             yield
         finally:
+            if app.state.market_scanner is not None:
+                await app.state.market_scanner.stop()
             if app.state.market_stream is not None:
                 await app.state.market_stream.stop()
                 aclose = getattr(app.state.market_stream.source, "aclose", None)

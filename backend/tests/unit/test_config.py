@@ -205,3 +205,46 @@ def test_simulated_notifications_are_refused_in_production(make_settings: Settin
 
     with pytest.raises(ValidationError):
         make_settings(app_env="production", notify_sms_provider="log")
+
+
+SCANNER_OWNER = "00000000-0000-4000-8000-000000000001"
+
+
+def test_market_scanner_is_off_by_default(make_settings: SettingsFactory) -> None:
+    settings = make_settings()
+    assert settings.market_scanner_enabled is False
+    assert settings.market_scanner_instruments == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"market_stream_enabled": False}, "needs MARKET_STREAM_ENABLED"),
+        ({"market_scanner_instruments": ""}, "1 to 50"),
+        ({"market_scanner_instruments": ",".join(f"NSE:S{i}" for i in range(51))}, "1 to 50"),
+        ({"market_scanner_instruments": "NSE:SBIN,NSE:SBIN"}, "must not repeat"),
+        ({"market_scanner_instruments": "sbin"}, "malformed"),
+    ],
+)
+def test_market_scanner_settings_are_checked(
+    make_settings: SettingsFactory, overrides: dict[str, object], message: str
+) -> None:
+    values: dict[str, object] = {
+        "market_scanner_enabled": True,
+        "market_stream_enabled": True,
+        "market_stream_owner_user_id": SCANNER_OWNER,
+        "market_scanner_instruments": "NSE:NHPC,NSE:NIFTY50",
+        **overrides,
+    }
+    with pytest.raises(ValidationError, match=message):
+        make_settings(**values)
+
+
+def test_market_scanner_reads_its_instrument_list(make_settings: SettingsFactory) -> None:
+    settings = make_settings(
+        market_scanner_enabled=True,
+        market_stream_enabled=True,
+        market_stream_owner_user_id=SCANNER_OWNER,
+        market_scanner_instruments="NSE:NHPC, NSE:NIFTY50",
+    )
+    assert settings.market_scanner_instruments == ["NSE:NHPC", "NSE:NIFTY50"]

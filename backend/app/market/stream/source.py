@@ -142,6 +142,8 @@ class MockTickSource:
         size = 0.01 if listing.is_index else 0.05
         price = max(_round_tick(last.price * (1 + self._random.gauss(0, 0.0004)), size), size)
         volume = None if last.volume is None else last.volume + self._random.randint(0, 2_000)
+        # A one-tick book around the price for stocks; indices have no depth.
+        bid = None if listing.is_index else max(_round_tick(price - size, size), size)
         tick = Tick(
             instrument_id=instrument_id,
             price=price,
@@ -151,6 +153,8 @@ class MockTickSource:
             previous_close=last.previous_close,
             volume=volume,
             exchange_time=self._clock(),
+            best_bid=bid,
+            best_ask=None if listing.is_index else _round_tick(price + size, size),
         )
         self._state[instrument_id] = tick
         return tick

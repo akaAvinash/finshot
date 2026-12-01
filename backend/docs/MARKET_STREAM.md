@@ -130,6 +130,29 @@ on staging to build the chart.
 - A broker-wide outage or an expired token affects this feed and any future order
   path alike (the contract notes this).
 
+## Market scanner (owner, advisory)
+
+`GET /api/v1/market/owner/scanner` and `/scanner/signals` (contract 0.16.0,
+"Market scanner"). Code: `app/market/scanner/` (rules are pure in
+`rules.py`; `service.py` holds one quotes subscription on the hub, so it uses
+one of `MARKET_STREAM_MAX_CONNECTIONS`). Advisory only: no order, broker or
+settings dependency. Signals are memory-only (newest
+`MARKET_SCANNER_MAX_SIGNALS`, default 1,000); a restart clears them and
+changes `runId`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MARKET_SCANNER_ENABLED` | `false` | Off: both routes answer 404. Needs `MARKET_STREAM_ENABLED=true`. |
+| `MARKET_SCANNER_INSTRUMENTS` | (empty) | 1 to 50 comma-separated ids to watch, e.g. `NSE:NIFTY50,NSE:NHPC`. |
+| `MARKET_SCANNER_STALE_AFTER_SECONDS` | `15` | Oldest quote a rule may read. |
+| `MARKET_SCANNER_PRICE_MOVE_STEP_PERCENT` | `2.0` | PRICE_MOVE level step. |
+| `MARKET_SCANNER_FAST_MOVE_PERCENT` / `_WINDOW_SECONDS` / `_COOLDOWN_SECONDS` | `1.0` / `60` / `300` | FAST_MOVE. |
+| `MARKET_SCANNER_RANGE_BREAK_COOLDOWN_SECONDS` | `900` | DAY_RANGE_BREAK (from 09:45 IST). |
+| `MARKET_SCANNER_SPREAD_BPS` / `_SPREAD_COOLDOWN_SECONDS` | `50` / `600` | WIDE_SPREAD (needs depth: Kite full-mode packets now carry best bid/ask). |
+
+Rules run only on quotes at most the stale limit old, with the feed `live`,
+09:15 to 15:30 IST (the mock feed, staging only, runs around the clock).
+
 ## Staging test steps (for wiring the chart)
 
 Needs the owner's go-ahead to deploy, and an ingress change: the Next.js proxy does

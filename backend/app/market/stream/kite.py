@@ -101,6 +101,8 @@ class RawTick:
     previous_close: float
     volume: int | None
     exchange_time: datetime | None
+    best_bid: float | None = None
+    best_ask: float | None = None
 
 
 def _u32(packet: bytes, start: int) -> int:
@@ -115,6 +117,18 @@ def _divisor(token: int) -> float:
     if segment == _SEGMENT_BCD:
         return 10_000.0
     return 100.0
+
+
+# A full packet's market depth: 5 bids then 5 asks from byte 64, each entry
+# quantity (4), price (4), orders (2) and 2 bytes of padding.
+_DEPTH_START = 64
+
+
+def _depth_price(packet: bytes, entry: int, div: float) -> float | None:
+    """The price of the depth entry at `entry`, or None when the book is
+    empty on that side (Kite sends 0)."""
+    price = _u32(packet, entry + 4)
+    return price / div if price > 0 else None
 
 
 def _epoch(seconds: int) -> datetime | None:
@@ -171,6 +185,8 @@ def _parse_packet(packet: bytes) -> RawTick | None:
             low=_u32(packet, 36) / div,
             previous_close=_u32(packet, 40) / div,
             exchange_time=_epoch(_u32(packet, 60)) if length == 184 else None,
+            best_bid=_depth_price(packet, _DEPTH_START, div) if length == 184 else None,
+            best_ask=_depth_price(packet, _DEPTH_START + 60, div) if length == 184 else None,
         )
     return None
 
@@ -405,6 +421,8 @@ class KiteTickSource:
             previous_close=raw.previous_close,
             volume=raw.volume,
             exchange_time=raw.exchange_time or self._clock(),
+            best_bid=raw.best_bid,
+            best_ask=raw.best_ask,
         )
 
     async def run(

@@ -6,6 +6,7 @@ falling back to permissive defaults.
 
 from __future__ import annotations
 
+import re
 import uuid
 from enum import StrEnum
 from functools import lru_cache
@@ -184,6 +185,20 @@ class Settings(BaseSettings):
     # the stream with 1013 and frees its connection slot.
     market_stream_send_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
     market_stream_mock_tick_seconds: float = Field(default=1.0, ge=0.05, le=60)
+    # Owner market scanner (contracts/openapi.yaml "Market scanner", 0.16.0).
+    # Advisory only: it reads the owner market stream and records signals in
+    # memory. Off by default; needs MARKET_STREAM_ENABLED=true.
+    market_scanner_enabled: bool = False
+    market_scanner_instruments: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    market_scanner_stale_after_seconds: int = Field(default=15, ge=1, le=600)
+    market_scanner_price_move_step_percent: float = Field(default=2.0, gt=0, le=50)
+    market_scanner_fast_move_percent: float = Field(default=1.0, gt=0, le=50)
+    market_scanner_fast_move_window_seconds: int = Field(default=60, ge=1, le=3600)
+    market_scanner_fast_move_cooldown_seconds: int = Field(default=300, ge=1, le=86_400)
+    market_scanner_range_break_cooldown_seconds: int = Field(default=900, ge=1, le=86_400)
+    market_scanner_spread_bps: float = Field(default=50.0, gt=0, le=10_000)
+    market_scanner_spread_cooldown_seconds: int = Field(default=600, ge=1, le=86_400)
+    market_scanner_max_signals: int = Field(default=1000, ge=10, le=10_000)
     # Kite Connect. The access token lives in a file (mode 0600) so the daily
     # token can be replaced without a restart; KITE_API_SECRET is needed only
     # by `python -m app.market.stream.kite_session exchange`.
@@ -327,7 +342,11 @@ class Settings(BaseSettings):
         return _split_csv(value)
 
     @field_validator(
-        "allowed_hosts", "cors_allowed_origins", "live_allowed_instruments", mode="before"
+        "allowed_hosts",
+        "cors_allowed_origins",
+        "live_allowed_instruments",
+        "market_scanner_instruments",
+        mode="before",
     )
     @classmethod
     def _parse_csv(cls, value: object) -> object:
@@ -521,6 +540,21 @@ class Settings(BaseSettings):
             ]
             if missing:
                 raise ValueError(f"BROKER_PROVIDER=kite needs {', '.join(missing)}")
+        return self
+
+    @model_validator(mode="after")
+    def _enforce_market_scanner_rules(self) -> Self:
+        if not self.market_scanner_enabled:
+            return self
+        if not self.market_stream_enabled:
+            raise ValueError("MARKET_SCANNER_ENABLED=true needs MARKET_STREAM_ENABLED=true")
+        ids = self.market_scanner_instruments
+        if not 1 <= len(ids) <= 50:
+            raise ValueError("MARKET_SCANNER_INSTRUMENTS needs 1 to 50 instrument ids")
+        if len(set(ids)) != len(ids):
+            raise ValueError("MARKET_SCANNER_INSTRUMENTS must not repeat an id")
+        if not all(re.fullmatch(r"NSE:[A-Z0-9_.&-]+", value) for value in ids):
+            raise ValueError("MARKET_SCANNER_INSTRUMENTS holds a malformed instrument id")
         return self
 
     @model_validator(mode="after")

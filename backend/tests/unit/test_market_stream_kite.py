@@ -244,3 +244,15 @@ def test_token_exchange_refusal_keeps_old_token(
     with httpx.Client(transport=transport) as client, pytest.raises(SystemExit):
         kite_session.exchange(settings, "bad", client)
     assert target.read_text() == "old"
+
+
+def test_full_equity_packets_carry_the_top_of_the_depth() -> None:
+    depth = b"".join(struct.pack(">IIHH", 10, 142960 - i * 5, 1, 0) for i in range(5))
+    depth += b"".join(struct.pack(">IIHH", 10, 142970 + i * 5, 1, 0) for i in range(5))
+    packet = equity_packet()[:64] + depth
+    (reliance,) = parse_ticker_frame(frame(packet))
+    assert (reliance.best_bid, reliance.best_ask) == (1429.60, 1429.70)
+    (empty,) = parse_ticker_frame(frame(equity_packet()))
+    assert (empty.best_bid, empty.best_ask) == (None, None)  # empty book
+    (quote_mode,) = parse_ticker_frame(frame(equity_packet(False)))
+    assert (quote_mode.best_bid, quote_mode.best_ask) == (None, None)

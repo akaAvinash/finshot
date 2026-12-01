@@ -31,9 +31,12 @@ EXEMPT = {
     "redeemTesterInvite",
     # Owner market reads: the contract puts 404 NOT_FOUND (feed off) before 401
     # and answers a session pending setup with MARKET_OWNER_FORBIDDEN, not
-    # TOTP_SETUP_REQUIRED. test_owner_market.py covers that order of checks.
+    # TOTP_SETUP_REQUIRED. test_owner_market.py and test_owner_scanner.py
+    # cover that order of checks.
     "getOwnerMarketQuotes",
     "searchOwnerInstruments",
+    "getOwnerScannerStatus",
+    "listOwnerScannerSignals",
 }
 FILL = {
     "sessionId": "00000000-0000-0000-0000-000000000001",

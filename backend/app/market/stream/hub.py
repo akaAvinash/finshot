@@ -176,6 +176,11 @@ class MarketStreamHub:
             return state, "brokerSessionEnded"
         return state, None
 
+    @property
+    def last_message_at(self) -> datetime | None:
+        """Server time of the last upstream message (tick or heartbeat)."""
+        return self._last_message
+
     def now(self) -> datetime:
         return self._clock()
 

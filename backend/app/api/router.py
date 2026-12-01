@@ -14,6 +14,7 @@ from app.api.routes import (
     market,
     market_stream,
     owner_market,
+    owner_scanner,
     paper,
     reports,
     settings,
@@ -26,6 +27,7 @@ api_router.include_router(settings.router)
 api_router.include_router(market.router)
 api_router.include_router(market_stream.router)
 api_router.include_router(owner_market.router)
+api_router.include_router(owner_scanner.router)
 api_router.include_router(brokers.router)
 api_router.include_router(broker_connections.router)
 api_router.include_router(strategies.router)

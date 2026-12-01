@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tradeo API Proposal
-  version: 0.15.0
+  version: 0.15.1
   description: |
     Proposed contract for Phase 2 market data (read-only), Phase A
     authentication, the demo broker workspace (no real broker access),
@@ -4812,6 +4812,19 @@ components:
             asOf:
               type: string
               format: date-time
+            bestBid:
+              type: [number, 'null']
+              exclusiveMinimum: 0
+              description: |
+                Best bid price in rupees from the market depth, or null when the
+                broker sends no bid (for example an index, or an empty book).
+                Optional; a client that does not read it keeps working.
+            bestAsk:
+              type: [number, 'null']
+              exclusiveMinimum: 0
+              description: |
+                Best ask price in rupees from the market depth, or null when the
+                broker sends no ask. Optional.
     OwnerQuotes:
       type: object
       additionalProperties: false

@@ -95,8 +95,11 @@ def test_signals_page_through_and_validate(
     seqs = [s["seq"] for s in body["items"] + rest["items"]]
     assert seqs == sorted(set(seqs), reverse=True) and rest["nextCursor"] is None
     assert {s["ruleId"] for s in body["items"] + rest["items"]} >= {"PRICE_MOVE", "WIDE_SPREAD"}
-    none = browser.get(f"{SIGNALS}?instrumentId=NSE:NIFTY50").json()
-    assert none["items"] == [] and none["runId"] == body["runId"]
+    # The mock feed also walks NIFTY50 in the background, so it may have a
+    # signal of its own; the filter must return only that instrument's.
+    nifty = browser.get(f"{SIGNALS}?instrumentId=NSE:NIFTY50").json()
+    assert all(s["instrumentId"] == "NSE:NIFTY50" for s in nifty["items"])
+    assert nifty["runId"] == body["runId"]
 
 
 @pytest.mark.parametrize(

@@ -11,6 +11,7 @@ import { Status } from "@/components/ui/status";
 import { getStagingAgentEvents, getStagingAgents, type StagingAgentEvents, type StagingAgentId } from "@/lib/api/staging-agents";
 import { stagingError } from "@/lib/api/staging-client";
 import { formatAgentTime } from "@/lib/agents";
+import { LiveMarketScanner } from "./live-market-scanner";
 
 type Roster = Awaited<ReturnType<typeof getStagingAgents>>;
 type Result<T> = { data: T } | { error: string };
@@ -21,7 +22,7 @@ const healthReasons: Record<string, string> = {
   DATA_STALE: "The latest evaluated data is stale.",
 };
 
-export function StagingAgents() {
+export function StagingAgents({ ownerMarketScanner }: { ownerMarketScanner: boolean }) {
   const [refresh, setRefresh] = useState(0);
   const [rosterRead, setRosterRead] = useState<{ refresh: number; result: Result<Roster> }>();
   const [filter, setFilter] = useState<StagingAgentId | "">("");
@@ -54,12 +55,16 @@ export function StagingAgents() {
   const page = events && "data" in events ? events.data : undefined;
 
   return <div className="space-y-4 sm:space-y-5">
-    <PageHeading title="Agents" description="Inspect the health and observations of the paper trading advisers."
-      actions={<div className="flex flex-wrap items-center gap-2"><Status tone="accent" dot>Staging advisory</Status>
-        <Button variant="outline" onClick={() => { setCursor(null); setRefresh((value) => value + 1); }}>Refresh agents</Button></div>} />
+    <PageHeading title="Agents" description={ownerMarketScanner
+      ? "Monitor market observations and review paper adviser activity."
+      : "Inspect the health and observations of the paper trading advisers."}
+      actions={<Button variant="outline" onClick={() => { setCursor(null); setRefresh((value) => value + 1); }}>
+        {ownerMarketScanner ? "Refresh paper advisers" : "Refresh agents"}
+      </Button>} />
+    {ownerMarketScanner && <LiveMarketScanner />}
     <Card className="flex items-start gap-2 border-primary/25 bg-primary/5 p-4 text-sm">
       <ShieldCheck aria-hidden className="mt-0.5 size-4 shrink-0 text-accent-foreground" />
-      <p><strong>Advisory only.</strong> Pausing advisers and acknowledging or dismissing items are unavailable in staging.</p>
+      <p><strong>Paper advisers.</strong> Pausing advisers and acknowledging or dismissing items are unavailable in staging.</p>
     </Card>
     {!roster && <DashboardSkeleton label="Loading agents" />}
     {roster && "error" in roster && <DataState error title="Agents could not load" description={roster.error} />}

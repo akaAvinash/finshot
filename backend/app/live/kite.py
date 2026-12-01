@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import csv
+import io
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -62,6 +64,8 @@ READ_INTERVAL_SECONDS = 0.15  # about 6 reads a second, under Kite's 10
 QUOTE_INTERVAL_SECONDS = 1.05  # Kite allows one quote request a second
 RATE_LIMIT_COOLDOWN_SECONDS = 1.0
 ACCOUNT_CHECK_MAX_AGE_SECONDS = 30.0  # keep-warm checks the account every 10 s
+TICK_TABLE_MAX_AGE_SECONDS = 6 * 3600.0  # the instrument dump changes once a day
+TICK_TABLE_RETRY_SECONDS = 60.0
 
 
 class _Refused(BrokerRejected):
@@ -157,6 +161,12 @@ class KiteOrderBroker:
         self._next_read = 0.0
         self._next_quote = 0.0
         self._cooldown_until = 0.0
+        # Tick size per trading symbol, in paise, from Kite's NSE instrument dump. Read
+        # only by the keep-warm loop; tick_paise() is a plain lookup so an order never
+        # waits for a download.
+        self._ticks: dict[str, int] = {}
+        self._ticks_loaded_at: float | None = None
+        self._ticks_tried_at: float | None = None
 
     # --- lifecycle -----------------------------------------------------------
     def start_keep_warm(self, interval_seconds: float = 10.0) -> None:
@@ -175,7 +185,44 @@ class KiteOrderBroker:
         while True:
             with contextlib.suppress(Exception):
                 await self.verify_account()
+            with contextlib.suppress(Exception):
+                await self.refresh_ticks()
             await asyncio.sleep(interval_seconds)
+
+    def tick_paise(self, instrument_id: str) -> int | None:
+        """The instrument's tick size in paise from the last instrument dump, or None
+        when it is unknown (not downloaded yet, or not in the dump)."""
+        _, _, symbol = instrument_id.partition(":")
+        return self._ticks.get(symbol)
+
+    async def refresh_ticks(self) -> None:
+        """Download the NSE instrument dump when the table is missing or old. A failed
+        attempt is retried after a minute; the old table stays in use meanwhile."""
+        now = time.monotonic()
+        if self._ticks_loaded_at is not None and now - self._ticks_loaded_at < (
+            TICK_TABLE_MAX_AGE_SECONDS
+        ):
+            return
+        if self._ticks_tried_at is not None and now - self._ticks_tried_at < (
+            TICK_TABLE_RETRY_SECONDS
+        ):
+            return
+        self._ticks_tried_at = now
+        response = await self._request("GET", "/instruments/NSE")
+        if response.status_code != 200:
+            raise BrokerUnknown(f"kite http {response.status_code}")
+        table: dict[str, int] = {}
+        for row in csv.DictReader(io.StringIO(response.text)):
+            symbol = (row.get("tradingsymbol") or "").strip()
+            try:
+                tick = _paise(row.get("tick_size"))
+            except BrokerUnknown:
+                continue
+            if symbol and tick > 0:
+                table[symbol] = tick
+        if table:
+            self._ticks = table
+            self._ticks_loaded_at = time.monotonic()
 
     async def verify_account(self) -> str | None:
         """Read /user/profile; remember whether it is the expected Kite user. Returns the
@@ -427,15 +474,17 @@ class KiteOrderBroker:
         return await self._http.request(method, path, params=params, data=data, headers=headers)
 
     async def _pace(self, path: str) -> None:
-        """Space reads (and quotes more widely) and honour a recent 429."""
+        """Space reads (and quotes more widely) and honour a recent 429, including one
+        that arrives while this read is waiting."""
         async with self._pace_lock:
-            now = time.monotonic()
-            gate = max(self._next_read, self._cooldown_until)
-            if path == "/quote":
-                gate = max(gate, self._next_quote)
-            if gate > now:
+            while True:
+                now = time.monotonic()
+                gate = max(self._next_read, self._cooldown_until)
+                if path == "/quote":
+                    gate = max(gate, self._next_quote)
+                if gate <= now:
+                    break
                 await asyncio.sleep(gate - now)
-            now = time.monotonic()
             self._next_read = now + self._read_interval
             if path == "/quote":
                 self._next_quote = now + self._quote_interval

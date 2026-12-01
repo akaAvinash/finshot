@@ -485,3 +485,96 @@ def test_a_wildcard_allows_any_nse_instrument_but_nothing_else(
     assert not service._allowed("BSE:SBIN")
     service._settings = kite_settings(make_settings, live_allowed_instruments=[SBIN])
     assert service._allowed(SBIN) and not service._allowed("NSE:ETERNAL")
+
+
+INSTRUMENTS_CSV = (
+    "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,"
+    "tick_size,lot_size,instrument_type,segment,exchange\n"
+    "1,1,NHPC,NHPC LTD,0,,0,0.01,1,EQ,NSE,NSE\n"
+    "2,2,SBIN,STATE BANK,0,,0,0.05,1,EQ,NSE,NSE\n"
+    "3,3,BROKEN,NO TICK,0,,0,,1,EQ,NSE,NSE\n"
+)
+
+
+def _ticks_broker(tmp_path: Path, handler: Any) -> KiteOrderBroker:
+    token = tmp_path / "t"
+    token.write_text("x")
+    return KiteOrderBroker(
+        api_key="K",
+        token_file=str(token),
+        clock=FakeClock(),
+        transport=httpx.MockTransport(handler),
+        read_interval_seconds=0,
+        quote_interval_seconds=0,
+    )
+
+
+async def test_each_instruments_own_tick_comes_from_the_instrument_dump(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, text=INSTRUMENTS_CSV)
+
+    broker = _ticks_broker(tmp_path, handler)
+    assert broker.tick_paise("NSE:NHPC") is None  # nothing downloaded yet: a plain lookup
+    await broker.refresh_ticks()
+    assert broker.tick_paise("NSE:NHPC") == 1
+    assert broker.tick_paise("NSE:SBIN") == 5
+    assert broker.tick_paise("NSE:BROKEN") is None and broker.tick_paise("NSE:NOSUCH") is None
+    await broker.refresh_ticks()
+    assert calls == ["/instruments/NSE"]  # the table is reused until it is old
+
+
+async def test_a_failed_download_keeps_the_old_table_and_waits_before_retrying(
+    tmp_path: Path,
+) -> None:
+    broker = _ticks_broker(tmp_path, lambda _r: httpx.Response(200, text=INSTRUMENTS_CSV))
+    await broker.refresh_ticks()
+    import time
+
+    broker._ticks_loaded_at = time.monotonic() - 7 * 3600  # as if the table were old
+    broker._ticks_tried_at = None
+    broker._http = httpx.AsyncClient(
+        base_url="https://api.kite.trade",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(500, text="down")),
+    )
+    with pytest.raises(BrokerUnknown):
+        await broker.refresh_ticks()
+    assert broker.tick_paise("NSE:NHPC") == 1  # the old table still answers
+    await broker.refresh_ticks()  # inside the retry window: no second request, no error
+
+
+async def test_a_429_that_arrives_while_a_read_waits_still_pauses_that_read(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import time
+
+    broker = _ticks_broker(tmp_path, lambda _r: httpx.Response(200, json={"status": "success"}))
+    broker._read_interval = 0.1
+    await broker._pace("/orders")  # opens a 0.1 s gap
+    waiter = asyncio.create_task(broker._pace("/orders"))
+    await asyncio.sleep(0.02)
+    broker._cooldown_until = time.monotonic() + 0.4  # the 429 lands while it waits
+    started = time.monotonic()
+    await waiter
+    assert time.monotonic() - started >= 0.35
+
+
+def test_the_service_prefers_the_brokers_tick_and_falls_back_to_the_setting(
+    make_settings: SettingsFactory,
+) -> None:
+    from app.live.service import LiveOrderService
+
+    class Knows:
+        def tick_paise(self, instrument_id: str) -> int | None:
+            return 1 if instrument_id == "NSE:NHPC" else None
+
+    service = object.__new__(LiveOrderService)
+    service._settings = kite_settings(make_settings, live_tick_size_paise=5)
+    service._broker = Knows()  # type: ignore[assignment]
+    assert service.tick_paise("NSE:NHPC") == 1  # the instrument's own tick
+    assert service.tick_paise("NSE:SBIN") == 5  # not in the dump: the global setting
+    service._broker = object()  # type: ignore[assignment]  # a broker with no tick table
+    assert service.tick_paise("NSE:NHPC") == 5

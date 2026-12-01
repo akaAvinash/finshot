@@ -229,7 +229,7 @@ class LiveProbeService:
             limit_price_paise=_buy_limit(
                 quote.ask_paise,
                 body.max_buy_price_paise,
-                self._orders._settings.live_tick_size_paise,
+                self._orders.tick_paise(body.instrument_id),
             ),
             product="MIS",
             validity="IOC",
@@ -488,7 +488,7 @@ class LiveProbeService:
             quantity=sell_qty,
             # No price floor: an exit is never price-blocked. The limit sits a little
             # below the bid so an IOC still fills when the bid moves while it travels.
-            limit_price_paise=_sell_limit(quote.bid_paise, orders._settings.live_tick_size_paise),
+            limit_price_paise=_sell_limit(quote.bid_paise, orders.tick_paise(order.instrument_id)),
             product="MIS",
             validity="IOC",
         )

@@ -227,11 +227,13 @@ tags:
       `getOwnerScannerStatus` in `rules`):
       - `PRICE_MOVE`: `changePercent` (from the previous close) reaches a
         multiple of `threshold` (default 2.0 percent) in either direction.
-        Once per instrument, direction and level per session day. The first
-        evaluated quote of an instrument after the scanner starts, or on a
-        new day, only arms the levels it has already passed, so a restart
-        does not repeat them and a move made before the scanner started is
-        not flagged. Severity `warning` from the second level on.
+        Once per instrument, direction and level per session day within a
+        run. The first evaluated quote of an instrument in a run, or on a
+        new day, only arms the levels that quote has already passed, so a
+        move made before the scanner started is not flagged. Nothing is
+        remembered across a restart: a level signalled before it can be
+        signalled again if the price leaves the level and returns to it.
+        Severity `warning` from the second level on.
       - `FAST_MOVE`: the price is at least `threshold` percent (default 1.0)
         above the lowest, or below the highest, price evaluated for that
         instrument in the last `windowSeconds` (default 60) of exchange
@@ -242,8 +244,8 @@ tags:
         quote of that instrument. `threshold` is 0 and unused. Quiet for
         `cooldownSeconds` (default 900) per instrument and direction.
       - `WIDE_SPREAD`: both `bestBid` and `bestAsk` are present and
-        `(bestAsk - bestBid) / ((bestAsk + bestBid) / 2)` is at least
-        `threshold` basis points (default 50). Instruments without market
+        `(bestAsk - bestBid) / ((bestAsk + bestBid) / 2) * 10000` (the
+        spread in basis points) is at least `threshold` (default 50). Instruments without market
         depth, such as indices, never fire it. Quiet for `cooldownSeconds`
         (default 600) per instrument.
 
@@ -253,7 +255,10 @@ tags:
 
       **Reading.** Poll `getOwnerScannerStatus` and the first page of
       `listOwnerScannerSignals` (every 5 seconds is enough) while the view is
-      open. New signals appear only on a first page; merge by `id`. When
+      open. Each poll starts from the first page, since new signals appear
+      only there. If that page holds no signal the client already has, it
+      follows `nextCursor` until it reaches a known `id` or the last page,
+      so a burst larger than one page is not missed. Merge by `id`. When
       `runId` changes, drop the signals held from the earlier run.
   - name: Alerts
     description: |

@@ -188,10 +188,14 @@ def test_preopen_and_future_stamped_quotes_are_not_evaluated() -> None:
     clock = Clock()
     scanner, _ = make(clock, ("NSE:NHPC",))
     opens = datetime(2026, 12, 1, 3, 45, tzinfo=UTC)  # 09:15 IST
+    clock.now = opens
     scanner.on_tick(tick(100.0, opens))  # arms
     clock.now = opens + timedelta(seconds=30)
     scanner.on_tick(tick(103.0, clock.now + timedelta(seconds=6)))  # 6 s in the future
     assert scanner.signals(limit=10).items == []
+    assert scanner.status().instruments[0].quote_timestamp == opens  # not stored
+    scanner.on_tick(tick(103.0, clock.now))  # a later valid tick still counts
+    assert "PRICE_MOVE" in [s.rule_id for s in scanner.signals(limit=10).items]
     other, _ = make(clock, ("NSE:NHPC",))
     clock.now = opens + timedelta(seconds=1)
     other.on_tick(tick(100.0, opens - timedelta(seconds=2)))  # pre-open stamp

@@ -217,14 +217,15 @@ class MarketScanner:
         held = self._latest.get(tick.instrument_id)
         if held is not None and tick.exchange_time < held.exchange_time:
             return
-        self._latest[tick.instrument_id] = tick
         now = self._clock()
+        if tick.exchange_time - now > MAX_FUTURE_SKEW:
+            return  # a future timestamp must not become the ordering baseline
+        self._latest[tick.instrument_id] = tick
         age = _age_ms(now, tick.exchange_time)
         if (
             self.feed_status() != "live"
             or not self._in_session(now)
             or not self._in_session(tick.exchange_time)  # no pre-open quotes after 09:15
-            or tick.exchange_time - now > MAX_FUTURE_SKEW
             or age > self._config.stale_after_seconds * 1000
         ):
             return  # never evaluate stale, off-session or degraded-feed data

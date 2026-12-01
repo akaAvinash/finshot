@@ -125,6 +125,11 @@ def test_a_probe_buys_holds_sells_and_reports_every_timing(
     assert done["state"] == "completed"
     assert done["realizedPnlPaise"] == BID - ASK  # buy at the ask, sell at the bid
     assert broker.place_calls == 2
+    buy, sell = broker.orders()
+    # IOC limits carry a small buffer so a moving quote does not cancel them; the
+    # exchange still fills at the best price (the ask and the bid).
+    assert ASK < buy.limit_price_paise <= ASK + 50
+    assert 0 < sell.limit_price_paise < BID
     timings = done["timings"]
     for name in (
         "appUs",

@@ -66,6 +66,7 @@ RATE_LIMIT_COOLDOWN_SECONDS = 1.0
 ACCOUNT_CHECK_MAX_AGE_SECONDS = 30.0  # keep-warm checks the account every 10 s
 TICK_TABLE_MAX_AGE_SECONDS = 6 * 3600.0  # the instrument dump changes once a day
 TICK_TABLE_RETRY_SECONDS = 60.0
+TICK_DOWNLOAD_DEADLINE_SECONDS = 5.0
 
 
 class _Refused(BrokerRejected):
@@ -185,8 +186,10 @@ class KiteOrderBroker:
         while True:
             with contextlib.suppress(Exception):
                 await self.verify_account()
+            # Own deadline: a slow instrument download must not hold up the next
+            # account check (orders fail closed when the check goes stale).
             with contextlib.suppress(Exception):
-                await self.refresh_ticks()
+                await asyncio.wait_for(self.refresh_ticks(), TICK_DOWNLOAD_DEADLINE_SECONDS)
             await asyncio.sleep(interval_seconds)
 
     def tick_paise(self, instrument_id: str) -> int | None:
@@ -209,6 +212,8 @@ class KiteOrderBroker:
             return
         self._ticks_tried_at = now
         response = await self._request("GET", "/instruments/NSE")
+        if response.status_code == 429:
+            self._cooldown_until = time.monotonic() + RATE_LIMIT_COOLDOWN_SECONDS
         if response.status_code != 200:
             raise BrokerUnknown(f"kite http {response.status_code}")
         table: dict[str, int] = {}

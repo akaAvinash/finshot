@@ -555,7 +555,8 @@ async def test_a_429_that_arrives_while_a_read_waits_still_pauses_that_read(
     broker._read_interval = 0.1
     await broker._pace("/orders")  # opens a 0.1 s gap
     waiter = asyncio.create_task(broker._pace("/orders"))
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0)  # one turn: the waiter takes the lock and reaches its sleep
+    assert broker._pace_lock.locked()
     broker._cooldown_until = time.monotonic() + 0.4  # the 429 lands while it waits
     started = time.monotonic()
     await waiter
@@ -578,3 +579,12 @@ def test_the_service_prefers_the_brokers_tick_and_falls_back_to_the_setting(
     assert service.tick_paise("NSE:SBIN") == 5  # not in the dump: the global setting
     service._broker = object()  # type: ignore[assignment]  # a broker with no tick table
     assert service.tick_paise("NSE:NHPC") == 5
+
+
+async def test_an_instrument_download_429_pauses_other_reads(tmp_path: Path) -> None:
+    import time
+
+    broker = _ticks_broker(tmp_path, lambda _r: httpx.Response(429, text="slow down"))
+    with pytest.raises(BrokerUnknown):
+        await broker.refresh_ticks()
+    assert broker._cooldown_until > time.monotonic()  # the shared read cooldown was set

@@ -548,6 +548,9 @@ class Settings(BaseSettings):
             return self
         if not self.market_stream_enabled:
             raise ValueError("MARKET_SCANNER_ENABLED=true needs MARKET_STREAM_ENABLED=true")
+        if self.market_stream_max_connections < 2:
+            # The scanner holds one connection slot for as long as it runs.
+            raise ValueError("MARKET_SCANNER_ENABLED=true needs MARKET_STREAM_MAX_CONNECTIONS >= 2")
         ids = self.market_scanner_instruments
         if not 1 <= len(ids) <= 50:
             raise ValueError("MARKET_SCANNER_INSTRUMENTS needs 1 to 50 instrument ids")

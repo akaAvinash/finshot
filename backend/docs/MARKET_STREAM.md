@@ -150,6 +150,12 @@ changes `runId`.
 | `MARKET_SCANNER_RANGE_BREAK_COOLDOWN_SECONDS` | `900` | DAY_RANGE_BREAK (from 09:45 IST). |
 | `MARKET_SCANNER_SPREAD_BPS` / `_SPREAD_COOLDOWN_SECONDS` | `50` / `600` | WIDE_SPREAD (needs depth: Kite full-mode packets now carry best bid/ask). |
 
+Because the scanner stays subscribed, its instruments' latest tick stays
+cached in the hub after the last chart or quotes client leaves, so a new
+chart connection can get that cached tick in its snapshot (its `asOf` shows
+its age). The scanner holds one `MARKET_STREAM_MAX_CONNECTIONS` slot, so the
+settings refuse it with a limit below 2.
+
 Rules run only on quotes at most the stale limit old, with the feed `live`,
 09:15 to 15:30 IST (the mock feed, staging only, runs around the clock).
 

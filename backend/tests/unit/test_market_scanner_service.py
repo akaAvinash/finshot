@@ -141,7 +141,7 @@ def test_status_reports_freshness_feed_and_unknown_ids() -> None:
     scanner, hub = make(clock, ("NSE:NHPC", "NSE:SBIN", "NSE:NOSUCH", "NSE:TCS"))
     import asyncio
 
-    asyncio.run(scanner._resolve_catalog())
+    asyncio.run(scanner.resolve_catalog())
     scanner.sample_feed()
     scanner.on_tick(tick(100.0, T0 - timedelta(seconds=20), "NSE:SBIN"))
     scanner.on_tick(tick(100.0, T0 - timedelta(seconds=2)))
@@ -182,3 +182,85 @@ def test_paging_cursor_filters_and_errors() -> None:
     other, _ = make(clock)
     with pytest.raises(InvalidCursorError, match="earlier run"):
         other.signals(limit=3, cursor=first.next_cursor)
+
+
+def test_preopen_and_future_stamped_quotes_are_not_evaluated() -> None:
+    clock = Clock()
+    scanner, _ = make(clock, ("NSE:NHPC",))
+    opens = datetime(2026, 12, 1, 3, 45, tzinfo=UTC)  # 09:15 IST
+    scanner.on_tick(tick(100.0, opens))  # arms
+    clock.now = opens + timedelta(seconds=30)
+    scanner.on_tick(tick(103.0, clock.now + timedelta(seconds=6)))  # 6 s in the future
+    assert scanner.signals(limit=10).items == []
+    other, _ = make(clock, ("NSE:NHPC",))
+    clock.now = opens + timedelta(seconds=1)
+    other.on_tick(tick(100.0, opens - timedelta(seconds=2)))  # pre-open stamp
+    other.on_tick(tick(103.0, opens - timedelta(seconds=1)))
+    assert other.signals(limit=10).items == []  # never armed or fired from pre-open
+    other.on_tick(tick(100.0, opens + timedelta(seconds=1)))  # in session: arms
+    clock.now = opens + timedelta(seconds=3)
+    other.on_tick(tick(103.0, clock.now))
+    assert "PRICE_MOVE" in [s.rule_id for s in other.signals(limit=10).items]
+
+
+def test_an_unlisted_instrument_is_checked_again() -> None:
+    import asyncio
+
+    clock = Clock()
+    scanner, hub = make(clock, ("NSE:NOSUCH",))
+    asyncio.run(scanner.resolve_catalog())
+    assert scanner.status().instruments[0].quote_state == "unknown"
+
+    async def listed(instrument_id: str) -> bool:
+        return True
+
+    hub.source.has_instrument = listed  # type: ignore[method-assign]
+    asyncio.run(scanner.resolve_catalog())
+    assert scanner.status().instruments[0].quote_state == "noData"
+
+
+def test_a_stalled_catalog_does_not_delay_feed_sampling() -> None:
+    import asyncio
+
+    from app.market.scanner import service as module
+
+    clock = Clock()
+    scanner, hub = make(clock, ("NSE:NHPC",))
+    stalled = asyncio.Event()
+
+    async def hang(instrument_id: str) -> bool:
+        stalled.set()
+        await asyncio.sleep(3600)
+        return True
+
+    hub.source.has_instrument = hang  # type: ignore[method-assign]
+
+    class Sub:
+        ready = asyncio.Event()
+
+        def take(self) -> dict[str, Tick]:
+            return {}
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def subscribe(ids: Any) -> Any:
+        yield Sub()
+
+    hub.subscribe_quotes = subscribe  # type: ignore[attr-defined]
+
+    async def run() -> None:
+        original = module.SAMPLE_SECONDS
+        module.SAMPLE_SECONDS = 0.01
+        try:
+            scanner.start()
+            await stalled.wait()
+            await asyncio.sleep(0.05)
+            hub.state = ("unavailable", None)
+            await asyncio.sleep(0.05)
+            await scanner.stop()
+        finally:
+            module.SAMPLE_SECONDS = original
+
+    asyncio.run(run())
+    assert [s.rule_id for s in scanner.signals(limit=10).items] == ["FEED_DEGRADED"]

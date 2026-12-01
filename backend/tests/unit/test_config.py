@@ -220,6 +220,7 @@ def test_market_scanner_is_off_by_default(make_settings: SettingsFactory) -> Non
     ("overrides", "message"),
     [
         ({"market_stream_enabled": False}, "needs MARKET_STREAM_ENABLED"),
+        ({"market_stream_max_connections": 1}, "MAX_CONNECTIONS >= 2"),
         ({"market_scanner_instruments": ""}, "1 to 50"),
         ({"market_scanner_instruments": ",".join(f"NSE:S{i}" for i in range(51))}, "1 to 50"),
         ({"market_scanner_instruments": "NSE:SBIN,NSE:SBIN"}, "must not repeat"),

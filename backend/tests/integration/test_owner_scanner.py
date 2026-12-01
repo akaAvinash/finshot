@@ -93,7 +93,7 @@ def test_signals_page_through_and_validate(
     rest = browser.get(f"{SIGNALS}?limit=100&cursor={body['nextCursor']}").json()
     check(contract, "OwnerScannerSignalPage", rest)
     seqs = [s["seq"] for s in body["items"] + rest["items"]]
-    assert seqs == sorted(seqs, reverse=True) and rest["nextCursor"] is None
+    assert seqs == sorted(set(seqs), reverse=True) and rest["nextCursor"] is None
     assert {s["ruleId"] for s in body["items"] + rest["items"]} >= {"PRICE_MOVE", "WIDE_SPREAD"}
     none = browser.get(f"{SIGNALS}?instrumentId=NSE:NIFTY50").json()
     assert none["items"] == [] and none["runId"] == body["runId"]

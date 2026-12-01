@@ -41,6 +41,10 @@ logger = structlog.get_logger(__name__)
 
 Clock = Callable[[], datetime]
 SAMPLE_SECONDS = 5.0
+CATALOG_SECONDS = 60.0
+# An exchange timestamp further ahead of the server clock than this is not
+# trusted as fresh (clock skew is normally well under a second).
+MAX_FUTURE_SKEW = timedelta(seconds=5)
 _DEGRADED: frozenset[FeedStatus] = frozenset({"stale", "tokenExpired", "disconnected"})
 _FEED_REASONS: dict[FeedStatus, str] = {
     "stale": "The Zerodha feed is stale: no upstream message has arrived lately.",
@@ -118,24 +122,38 @@ class MarketScanner:
             self._task = None
 
     async def _run(self) -> None:
-        async with self._hub.subscribe_quotes(self._config.instrument_ids) as subscriber:
-            while True:
-                with contextlib.suppress(TimeoutError):
-                    async with asyncio.timeout(SAMPLE_SECONDS):
-                        await subscriber.ready.wait()
-                try:
-                    await self._resolve_catalog()
-                    self.sample_feed()
-                    for tick in subscriber.take().values():
-                        self.on_tick(tick)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # keep scanning; never log tick contents
-                    logger.warning("market_scanner_step_failed", error_type=type(exc).__name__)
+        catalog = asyncio.create_task(self._catalog_loop())
+        try:
+            async with self._hub.subscribe_quotes(self._config.instrument_ids) as subscriber:
+                while True:
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(SAMPLE_SECONDS):
+                            await subscriber.ready.wait()
+                    try:
+                        self.sample_feed()
+                        for tick in subscriber.take().values():
+                            self.on_tick(tick)
+                    except Exception as exc:  # keep scanning; never log tick contents
+                        logger.warning("market_scanner_step_failed", error_type=type(exc).__name__)
+        finally:
+            catalog.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await catalog
 
-    async def _resolve_catalog(self) -> None:
+    async def _catalog_loop(self) -> None:
+        """Resolves which watched ids the catalog lists, on its own task so a
+        slow catalog download never delays feed sampling. A listed id stays
+        resolved; an unlisted one is checked again on later passes."""
+        while True:
+            try:
+                await self.resolve_catalog()
+            except Exception as exc:
+                logger.warning("market_scanner_catalog_failed", error_type=type(exc).__name__)
+            await asyncio.sleep(CATALOG_SECONDS)
+
+    async def resolve_catalog(self) -> None:
         for instrument_id in self._config.instrument_ids:
-            if instrument_id in self._known:
+            if self._known.get(instrument_id) is True:
                 continue
             try:
                 self._known[instrument_id] = await self._hub.source.has_instrument(instrument_id)
@@ -205,6 +223,8 @@ class MarketScanner:
         if (
             self.feed_status() != "live"
             or not self._in_session(now)
+            or not self._in_session(tick.exchange_time)  # no pre-open quotes after 09:15
+            or tick.exchange_time - now > MAX_FUTURE_SKEW
             or age > self._config.stale_after_seconds * 1000
         ):
             return  # never evaluate stale, off-session or degraded-feed data

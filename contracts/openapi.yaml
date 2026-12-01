@@ -305,7 +305,8 @@ tags:
 
       **Kill switch.** In this version it is server configuration only
       (shown read-only, with its reason and since when). While engaged,
-      every agent is `paused` and produces nothing. An operation to switch
+      no agent produces anything, and every built agent is `paused` (an
+      agent that is not built yet stays `notBuilt`, rule 1). An operation to switch
       it is a later contract.
 
       **Decision log.** The controller appends one line for each handoff
@@ -320,8 +321,11 @@ tags:
       below to the same number above the at-the-money strike, calls and
       puts. The at-the-money strike is the listed strike nearest the
       underlying's last price; the window re-centres (and the subscription
-      changes) when another strike becomes nearest. The universe stays below
-      the Zerodha limit of 3,000 instruments per connection.
+      changes) when another strike becomes nearest. The configured universe
+      (underlyings x expiries x (2 x strikesEachSide + 1) x 2) must be at
+      most 3,000 instruments, the Zerodha limit per connection. The server
+      checks this at startup and refuses to start the scanner with a larger
+      configuration; it never trims the universe silently.
 
       **Shortlist.** Every `cycleSeconds` (default 10) the scanner ranks the
       contracts and publishes the top `shortlistSize` (default 20). A
@@ -338,10 +342,11 @@ tags:
       - `min(|changePercent| / priceMoveStepPercent, 3)`, the change from
         the previous close over the scanner rule step (default 2.0).
       Contracts with a score of 0 are left out. Ties keep instrument id
-      order. A contract whose spread is wider than `maxSpreadBps` (default
-      200) is still ranked, with the reason `WIDE_SPREAD`. `reasons` lists
-      every part above 0 (`FAST_MOVE`, `OI_CHANGE`, `PRICE_MOVE`) and
-      `WIDE_SPREAD`. A handoff's `dataAsOf` is the exchange time of the
+      order. A contract whose `spreadBps` is greater than `maxSpreadBps`
+      (default 200) is left out before ranking, so it cannot take a place
+      from another contract; a contract exactly at the limit, or with no
+      bid or ask, stays eligible. `reasons` lists every part above 0
+      (`FAST_MOVE`, `OI_CHANGE`, `PRICE_MOVE`). A handoff's `dataAsOf` is the exchange time of the
       newest quote among the underlyings.
   - name: Alerts
     description: |
@@ -5630,7 +5635,7 @@ components:
             required: [code, text]
             properties:
               code:
-                enum: [FAST_MOVE, OI_CHANGE, PRICE_MOVE, WIDE_SPREAD]
+                enum: [FAST_MOVE, OI_CHANGE, PRICE_MOVE]
               text:
                 type: string
                 minLength: 1

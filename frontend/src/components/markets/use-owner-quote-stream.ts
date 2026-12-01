@@ -71,10 +71,10 @@ export function useOwnerQuoteStream(batch: string) {
         return;
       }
       socket = connection;
+      let receivedSnapshot = false;
       connection.onopen = () => {
         if (socket !== connection || abort.signal.aborted) return;
         connectedAt = lastFrameAt = Date.now();
-        publish("connected");
       };
       connection.onclose = ({ code }) => disconnect(connection, code);
       connection.onmessage = ({ data }) => {
@@ -83,10 +83,17 @@ export function useOwnerQuoteStream(batch: string) {
         if (!frame || (frame.type === "quotes" && !state.data)) return;
         lastFrameAt = Date.now();
         if (lastFrameAt - connectedAt >= marketStreamTimeout) attempts = 0;
+        if (receivedSnapshot && state.status?.state === "unavailable" && frame.type === "status" &&
+          frame.state !== "unavailable") {
+          // The server resumes deltas on this socket. A new subscription gets a fresh snapshot.
+          disconnect(connection, 1013);
+          return;
+        }
+        if (frame.type === "snapshot") receivedSnapshot = true;
         const next = applyOwnerQuoteFrame(state, frame);
         if (next === state) return;
         state = next;
-        if (renderFrame === undefined) renderFrame = requestAnimationFrame(() => {
+        if ((state.data || state.status?.state === "unavailable") && renderFrame === undefined) renderFrame = requestAnimationFrame(() => {
           renderFrame = undefined;
           publish("connected");
         });

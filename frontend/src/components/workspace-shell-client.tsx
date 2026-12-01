@@ -44,13 +44,13 @@ function Navigation({ pathname, tester, onNavigate }: { pathname: string; tester
   );
 }
 
-function SessionControls({ mode }: { mode: AuthMode }) {
+function SessionControls({ mode, liveOrders }: { mode: AuthMode; liveOrders: boolean }) {
   const preview = mode === "preview";
   const [error, action, pending] = useActionState(preview ? signOut : stagingSignOut, null);
   return (
     <div className="border-t border-border pt-3">
       <div className="mb-2 flex items-center gap-2 px-3 text-xs text-muted-foreground">
-        <FlaskConical aria-hidden className="size-3.5 text-accent-foreground" /> {preview ? "Simulated session" : "Paper session"}
+        <FlaskConical aria-hidden className="size-3.5 text-accent-foreground" /> {preview ? "Simulated session" : liveOrders ? "Live order session" : "Paper session"}
       </div>
       <form action={action}>
         <Button type="submit" variant="ghost" className="w-full justify-start px-3" disabled={pending}>
@@ -66,6 +66,8 @@ export function WorkspaceShellClient({ mode, tester, children }: { mode: AuthMod
   const pathname = usePathname();
   const [menuOpen, setMenuOpen] = useState(false);
   const activeRoute = workspaceRoutes.find(({ slug }) => pathname === `/${slug}`);
+  const liveOrders = mode === "staging" && !tester && pathname === "/live-test";
+  const workspaceLabel = tester ? "Tester · Paper only" : mode === "preview" ? "Preview" : liveOrders ? "Live orders" : "Paper trading";
 
   return (
     <div className="min-h-dvh lg:grid lg:grid-cols-[13.5rem_minmax(0,1fr)] lg:bg-sidebar xl:grid-cols-[15rem_minmax(0,1fr)]">
@@ -79,7 +81,7 @@ export function WorkspaceShellClient({ mode, tester, children }: { mode: AuthMod
         <div className="mt-3 mb-6">
           <Navigation pathname={pathname} tester={tester} />
         </div>
-        <div className="mt-auto pb-4"><SessionControls mode={mode} /></div>
+        <div className="mt-auto pb-4"><SessionControls mode={mode} liveOrders={liveOrders} /></div>
       </aside>
 
       <div className="relative min-w-0 bg-background">
@@ -96,7 +98,7 @@ export function WorkspaceShellClient({ mode, tester, children }: { mode: AuthMod
                   <DialogDescription className="sr-only">Go to a FinShot workspace page.</DialogDescription>
                   <div className="mb-5 self-start"><Wordmark /></div>
                   <Navigation pathname={pathname} tester={tester} onNavigate={() => setMenuOpen(false)} />
-                  <div className="mt-auto"><SessionControls mode={mode} /></div>
+                  <div className="mt-auto"><SessionControls mode={mode} liveOrders={liveOrders} /></div>
                 </DialogContent>
               </Dialog>
             </div>
@@ -108,7 +110,7 @@ export function WorkspaceShellClient({ mode, tester, children }: { mode: AuthMod
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
-            <Status tone="accent" dot>{tester ? "Tester · Paper only" : mode === "preview" ? "Preview" : "Paper trading"}</Status>
+            <Status tone={liveOrders ? "negative" : "accent"} dot>{workspaceLabel}</Status>
             <div className="mx-1 hidden h-5 w-px bg-border sm:block" />
             <ThemeToggle />
             <Button asChild variant="ghost" size="icon" className="hidden sm:inline-flex">

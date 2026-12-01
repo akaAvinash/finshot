@@ -412,6 +412,10 @@ test("streams owner quotes across the Dashboard and Markets, recovers and stops 
   expect(httpQuotes).toHaveLength(1);
   await page.clock.fastForward(1600);
   await expect.poll(() => sockets.length).toBe(2);
+  sockets[1].send(status("live"));
+  await page.clock.fastForward(1000);
+  await expect(page.getByText(/Delayed quotes/)).toBeVisible();
+  await expect(indices).toContainText("23,200.00");
   sockets[1].send(snapshot(25115));
   await expect(indices).toContainText("25,115.00");
   await expect(page.getByText(/Delayed quotes/)).toHaveCount(0);
@@ -458,10 +462,29 @@ test("streams owner quotes across the Dashboard and Markets, recovers and stops 
   }));
   await expect(watchlist).toContainText("₹2,885.00");
   await expect(page.getByText(/Delayed quotes/)).toHaveCount(0);
-  await sockets[4].close({ code: 4401 });
-  await expect(page.getByRole("heading", { name: "Your session ended" })).toBeVisible();
+
+  sockets[4].send(status("unavailable", "brokerSessionEnded"));
+  await expect(page.getByRole("link", { name: "Reconnect in Brokers" })).toBeVisible();
   await expect(watchlist).not.toContainText("₹2,885.00");
   expect(httpQuotes).toHaveLength(2);
+  sockets[4].send(status("live"));
+  prices(sockets[4], quote("NSE:M&M", 2886, marketSnapshot));
+  await expect.poll(() => closed.includes(sockets[4])).toBe(true);
+  await expect(page.getByText(/Delayed quotes/)).toBeVisible();
+  await expect(watchlist).toContainText("₹250.00");
+  await expect(watchlist).not.toContainText("₹2,886.00");
+  await page.clock.fastForward(1600);
+  await expect.poll(() => sockets.length).toBe(6);
+  sockets[5].send(JSON.stringify({
+    type: "snapshot", source: "market", session, quotes: [quote("NSE:M&M", 2887, marketSnapshot)], unknown: [],
+  }));
+  await expect(watchlist).toContainText("₹2,887.00");
+  await expect(page.getByText(/Delayed quotes/)).toHaveCount(0);
+
+  await sockets[5].close({ code: 4401 });
+  await expect(page.getByRole("heading", { name: "Your session ended" })).toBeVisible();
+  await expect(watchlist).not.toContainText("₹2,887.00");
+  expect(httpQuotes).toHaveLength(3);
   expect(publicReads).toEqual([]);
 });
 

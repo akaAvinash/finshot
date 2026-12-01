@@ -49,6 +49,8 @@ class Tick:
     # depth (an index, an empty book, or a quote-mode packet).
     best_bid: float | None = None
     best_ask: float | None = None
+    # Open interest, for a derivative only (None for a stock or an index).
+    oi: int | None = None
 
 
 def session_open(day: date) -> datetime:

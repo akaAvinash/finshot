@@ -249,3 +249,83 @@ def test_market_scanner_reads_its_instrument_list(make_settings: SettingsFactory
         market_scanner_instruments="NSE:NHPC, NSE:NIFTY50",
     )
     assert settings.market_scanner_instruments == ["NSE:NHPC", "NSE:NIFTY50"]
+
+
+PIPELINE_ON: dict[str, object] = {
+    "market_scanner_enabled": True,
+    "market_stream_enabled": True,
+    "market_stream_owner_user_id": SCANNER_OWNER,
+    "market_scanner_instruments": "NSE:NHPC",
+    "market_scanner_options_enabled": True,
+}
+
+
+def test_market_pipeline_is_off_by_default(make_settings: SettingsFactory) -> None:
+    settings = make_settings()
+    assert settings.market_scanner_options_enabled is False
+    assert settings.market_pipeline_kill_switch is False
+    assert settings.market_scanner_option_underlyings == [
+        "NSE:NIFTY50",
+        "NSE:BANKNIFTY",
+        "NSE:FINNIFTY",
+    ]
+    assert settings.market_scanner_option_expiries == 2
+    assert settings.market_scanner_option_strikes_each_side == 10
+
+
+def test_market_pipeline_defaults_are_accepted(make_settings: SettingsFactory) -> None:
+    settings = make_settings(**PIPELINE_ON)
+    assert settings.market_pipeline_cycle_seconds == 10
+    assert settings.market_pipeline_max_spread_bps == 200
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"market_scanner_enabled": False, "market_scanner_instruments": ""}, "SCANNER_ENABLED"),
+        ({"market_stream_max_connections": 2}, "MAX_CONNECTIONS >= 3"),
+        ({"market_scanner_option_underlyings": ""}, "1 to 5"),
+        ({"market_scanner_option_underlyings": "NSE:NIFTY50,NSE:NIFTY50"}, "1 to 5"),
+        ({"market_scanner_option_underlyings": "NSE:SBIN"}, "supports only"),
+        ({"market_scanner_option_strikes_each_side": 51}, "less than or equal to 50"),
+    ],
+)
+def test_market_pipeline_settings_are_checked(
+    make_settings: SettingsFactory, overrides: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        make_settings(**{**PIPELINE_ON, **overrides})
+
+
+def test_market_pipeline_refuses_a_universe_over_the_connection_limit(
+    make_settings: SettingsFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.market.options import OPTION_UNDERLYINGS
+
+    # Five underlyings x 4 x 101 x 2 = 4,040 contracts: refused, never trimmed.
+    extra = {f"NSE:EXTRA{i}": f"EXTRA{i}" for i in range(2)}
+    monkeypatch.setattr("app.core.config.OPTION_UNDERLYINGS", {**OPTION_UNDERLYINGS, **extra})
+    with pytest.raises(ValidationError, match="would watch 4040 contracts"):
+        make_settings(
+            **{
+                **PIPELINE_ON,
+                "market_scanner_option_underlyings": ",".join(
+                    ["NSE:NIFTY50", "NSE:BANKNIFTY", "NSE:FINNIFTY", *extra]
+                ),
+                "market_scanner_option_expiries": 4,
+                "market_scanner_option_strikes_each_side": 50,
+            }
+        )
+
+
+def test_market_pipeline_counts_the_whole_shared_connection(make_settings: SettingsFactory) -> None:
+    # 3 x 4 x 101 x 2 = 2,424 contracts + 3 underlyings + 1 scanner id + 3 x 100
+    # for the other owner connections = 2,728: allowed.
+    wide = {
+        "market_scanner_option_expiries": 4,
+        "market_scanner_option_strikes_each_side": 50,
+    }
+    make_settings(**{**PIPELINE_ON, **wide})
+    # Ten owner connections add 800: 3,228 is over the limit, refused.
+    with pytest.raises(ValidationError, match="would carry 3228 instruments"):
+        make_settings(**{**PIPELINE_ON, **wide, "market_stream_max_connections": 10})

@@ -50,6 +50,8 @@ from app.live.probe import LiveProbeService
 from app.live.service import LiveOrderService
 from app.live.simulated import SimulatedBroker
 from app.market.demo import DemoMarketDataProvider
+from app.market.pipeline.service import OptionsPipeline, PipelineConfig
+from app.market.pipeline.shortlist import RankConfig
 from app.market.provider import DisabledMarketDataProvider, MarketDataProvider
 from app.market.scanner.rules import RuleConfig
 from app.market.scanner.service import MarketScanner, ScannerConfig
@@ -224,6 +226,31 @@ def create_app(
                 clock=clock,
             )
             app.state.market_scanner.start()
+        app.state.market_pipeline = None
+        if settings.market_scanner_options_enabled and app.state.market_scanner is not None:
+            app.state.market_pipeline = OptionsPipeline(
+                app.state.market_stream,
+                app.state.market_scanner,
+                PipelineConfig(
+                    underlyings=tuple(settings.market_scanner_option_underlyings),
+                    expiries=settings.market_scanner_option_expiries,
+                    strikes_each_side=settings.market_scanner_option_strikes_each_side,
+                    cycle_seconds=settings.market_pipeline_cycle_seconds,
+                    rank=RankConfig(
+                        shortlist_size=settings.market_pipeline_shortlist_size,
+                        move_window_seconds=settings.market_pipeline_move_window_seconds,
+                        fast_move_percent=settings.market_scanner_fast_move_percent,
+                        oi_step_percent=settings.market_pipeline_oi_step_percent,
+                        price_move_step_percent=settings.market_scanner_price_move_step_percent,
+                        max_spread_bps=settings.market_pipeline_max_spread_bps,
+                        freshness_limit_seconds=settings.market_pipeline_freshness_limit_seconds,
+                    ),
+                    kill_switch=settings.market_pipeline_kill_switch,
+                    kill_switch_reason=settings.market_pipeline_kill_switch_reason,
+                ),
+                clock=clock,
+            )
+            app.state.market_pipeline.start()
         if settings.retention_worker_enabled:
             workers.append(
                 asyncio.create_task(
@@ -280,6 +307,8 @@ def create_app(
         try:
             yield
         finally:
+            if app.state.market_pipeline is not None:
+                await app.state.market_pipeline.stop()
             if app.state.market_scanner is not None:
                 await app.state.market_scanner.stop()
             if app.state.market_stream is not None:

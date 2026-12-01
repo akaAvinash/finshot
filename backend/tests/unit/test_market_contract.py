@@ -97,6 +97,8 @@ def test_contract_lists_three_read_only_market_operations(contract: dict[str, An
         f"{MARKET}/owner/instruments",
         f"{MARKET}/owner/scanner",
         f"{MARKET}/owner/scanner/signals",
+        f"{MARKET}/owner/scanner/shortlist",
+        f"{MARKET}/owner/pipeline",
     }
 
 

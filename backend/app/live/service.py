@@ -593,6 +593,15 @@ class LiveOrderService:
                 403, "OUTSIDE_TRADING_WINDOW", "Arming or the trading window ended; not sent."
             )
 
+    def tick_paise(self, instrument_id: str) -> int:
+        """The instrument's own tick size when the broker knows it (Kite's instrument
+        dump), else the global LIVE_TICK_SIZE_PAISE."""
+        lookup = getattr(self._broker, "tick_paise", None)
+        known = lookup(instrument_id) if callable(lookup) else None
+        return (
+            known if isinstance(known, int) and known > 0 else self._settings.live_tick_size_paise
+        )
+
     async def fresh_quote(self, instrument_id: str) -> Quote:
         if not self._allowed(instrument_id):
             raise _error(403, "RISK_BLOCKED", "That instrument is not enabled for live orders.")
@@ -697,7 +706,7 @@ class LiveOrderService:
         needed = 2 if probe is not None else 1
         if await self._orders_today(db, user_id, now) + needed > settings.live_max_orders_per_day:
             raise _error(403, "LIVE_LIMIT_EXCEEDED", "The daily live order limit is used up.")
-        if order.limit_price_paise % settings.live_tick_size_paise != 0:
+        if order.limit_price_paise % self.tick_paise(order.instrument_id) != 0:
             raise ApiError(400, "INVALID_REQUEST", "The price is not a multiple of the tick size.")
         row.dispatch_deadline = min(arming.expires_at, end)
         if probe is not None:

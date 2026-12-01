@@ -728,7 +728,8 @@ def _buy_limit(ask_paise: int, max_buy_paise: int, tick_paise: int) -> int:
     the caller's maximum buy price (the ask itself is already known to be within it)."""
     padded = -(-ask_paise * (10_000 + IOC_BUFFER_BPS) // 10_000)  # ceil
     padded = -(-padded // tick_paise) * tick_paise
-    return max(ask_paise, min(padded, max_buy_paise))
+    cap = max_buy_paise // tick_paise * tick_paise  # never above the maximum, on a tick
+    return max(ask_paise, min(padded, cap))
 
 
 def _sell_limit(bid_paise: int, tick_paise: int) -> int:

@@ -11,6 +11,11 @@ def test_buy_limit_sits_a_little_above_the_ask_and_on_a_tick() -> None:
     assert _buy_limit(7881, 8000, 5) == 7925  # rounded up to the 5-paise tick
 
 
+def test_a_binding_maximum_that_is_not_a_tick_multiple_is_rounded_down_to_a_tick() -> None:
+    assert _buy_limit(7875, 7899, 5) == 7895  # 7875 * 1.005 -> 7915 padded, cap 7899 -> 7895
+    assert _buy_limit(7875, 7876, 5) == 7875  # the aligned ask survives a tight cap
+
+
 def test_buy_limit_never_exceeds_the_maximum_buy_price_or_drops_below_the_ask() -> None:
     assert _buy_limit(7881, 7881, 1) == 7881
     assert _buy_limit(7881, 7890, 1) == 7890

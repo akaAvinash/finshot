@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tradeo API Proposal
-  version: 0.15.1
+  version: 0.16.0
   description: |
     Proposed contract for Phase 2 market data (read-only), Phase A
     authentication, the demo broker workspace (no real broker access),
@@ -17,7 +17,9 @@ info:
     frontend uses deterministic demo responses in
     development. This contract describes future endpoints and does not declare
     a deployed backend. No endpoint here places, modifies or cancels a real
-    order; paper orders exist only in the server's paper ledger.
+    order; paper orders exist only in the server's paper ledger. The
+    owner-only market scanner is advisory: it records signals and never
+    places or proposes an order.
 
     **Request IDs (every operation).** A client may send `X-Request-ID`
     (1 to 64 characters from `A-Z a-z 0-9 . _ -`). The server uses a
@@ -160,6 +162,99 @@ tags:
       cancel a paper order, change a risk limit, send a paper command or
       authorise anything; the paper engine, its risk engine and the halt do
       not read agent output. Every agent endpoint is read-only (`GET`).
+  - name: Market scanner
+    description: |
+      An owner-only, **advisory** scanner that watches a server-configured
+      list of NSE instruments on the owner's live Zerodha feed (the same
+      server-side feed as the owner market stream) and records a signal when
+      a deterministic rule fires. No language model is involved.
+
+      **Advisory only.** The scanner never places, modifies or cancels an
+      order, never proposes an order, quantity or price, and never changes a
+      live-order, risk or broker setting. No scanner operation accepts a
+      write. A signal says what was observed, not what to do.
+
+      **Enabling and access.** Off by default. The operations are served
+      only while both the owner market feed and the scanner are enabled on
+      the server; otherwise every caller except a tester gets
+      `404 NOT_FOUND`. Access and the order of checks are otherwise those of
+      `getOwnerMarketQuotes`. The watched list (1 to 50 instruments) and the
+      rule thresholds are server configuration, shown by
+      `getOwnerScannerStatus`; this version has no API to change them.
+
+      **Time fields.** `quoteTimestamp` is the exchange timestamp of the
+      quote a rule read (UTC). `observedAt` is the server time at which the
+      scanner evaluated that quote and recorded the signal. `dataAgeMs` is
+      `observedAt - quoteTimestamp` in whole milliseconds, floored at 0
+      because the exchange and server clocks can differ slightly. It is the
+      age *at observation*; a client showing the age now computes
+      `now - quoteTimestamp` itself.
+
+      **Staleness rule.** `staleAfterSeconds` (server setting, default 15)
+      is the oldest a quote may be.
+      1. Rules run only on a quote whose age at observation is at most
+         `staleAfterSeconds`, while the feed status is `live` and during the
+         regular session, 09:15 to 15:30 IST on weekdays (pre-open quotes
+         from 09:00 are not evaluated). A quote failing any condition is
+         skipped and never produces a rule signal. So every `rule` signal
+         has `feedStatus: live` and `dataAgeMs <= staleAfterSeconds * 1000`.
+      2. Per instrument, `getOwnerScannerStatus` reports `fresh` when its
+         newest quote was at most `staleAfterSeconds` old at `asOf`, `stale`
+         when older (no tick lately, for example an illiquid stock, a halt or
+         an exchange holiday), `noData` when no quote has arrived since the
+         scanner started, and `unknown` when the id is not in the instrument
+         catalog. Outside the session most instruments read `stale`; the
+         feed status `closed` explains why.
+
+      **Feed status** (`OwnerScannerFeedStatus`) is the upstream feed state,
+      mapped from the market stream's `MarketStatus`:
+      `live` (connected and receiving, 09:00 to 15:30 IST on weekdays),
+      `closed` (outside those hours; exchange holidays are not known, so a
+      holiday reads `stale` during them), `stale` (connected, but no
+      upstream message for longer than the feed's own limit),
+      `tokenExpired` (Zerodha refused or lacks the daily access token: the
+      owner fixes it with Brokers > Reconnect and the scanner recovers by
+      itself) and `disconnected` (no upstream connection for another or an
+      unknown reason; the server reconnects with backoff).
+
+      **Feed signals.** During the regular session the scanner samples the
+      feed status at least every 5 seconds. When it changes from `live` to
+      `stale`, `tokenExpired` or `disconnected` it records one
+      `FEED_DEGRADED` signal, and when it is `live` again after that, one
+      `FEED_RESTORED`. A change to or from `closed` records nothing.
+
+      **Rules** (version 1; thresholds are server settings, reported by
+      `getOwnerScannerStatus` in `rules`):
+      - `PRICE_MOVE`: `changePercent` (from the previous close) reaches a
+        multiple of `threshold` (default 2.0 percent) in either direction.
+        Once per instrument, direction and level per session day. The first
+        evaluated quote of an instrument after the scanner starts, or on a
+        new day, only arms the levels it has already passed, so a restart
+        does not repeat them and a move made before the scanner started is
+        not flagged. Severity `warning` from the second level on.
+      - `FAST_MOVE`: the price is at least `threshold` percent (default 1.0)
+        above the lowest, or below the highest, price evaluated for that
+        instrument in the last `windowSeconds` (default 60) of exchange
+        time. Then quiet for `cooldownSeconds` (default 300) per instrument
+        and direction.
+      - `DAY_RANGE_BREAK`: from 09:45 IST, the session high rises above (or
+        the session low falls below) the value in the previous evaluated
+        quote of that instrument. `threshold` is 0 and unused. Quiet for
+        `cooldownSeconds` (default 900) per instrument and direction.
+      - `WIDE_SPREAD`: both `bestBid` and `bestAsk` are present and
+        `(bestAsk - bestBid) / ((bestAsk + bestBid) / 2)` is at least
+        `threshold` basis points (default 50). Instruments without market
+        depth, such as indices, never fire it. Quiet for `cooldownSeconds`
+        (default 600) per instrument.
+
+      **Storage.** Signals are kept in server memory only (the newest 1,000),
+      because the Zerodha terms restrict storing their market data. A server
+      restart clears them and starts a new `runId`.
+
+      **Reading.** Poll `getOwnerScannerStatus` and the first page of
+      `listOwnerScannerSignals` (every 5 seconds is enough) while the view is
+      open. New signals appear only on a first page; merge by `id`. When
+      `runId` changes, drop the signals held from the earlier run.
   - name: Alerts
     description: |
       A durable, per-user alert inbox. The server records an alert when
@@ -751,6 +846,117 @@ paths:
           $ref: '#/components/responses/OwnerMarketDisabled'
         '503':
           $ref: '#/components/responses/OwnerMarketUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/market/owner/scanner:
+    get:
+      operationId: getOwnerScannerStatus
+      tags: [Market scanner]
+      summary: Read the owner market scanner's status
+      description: |
+        Owner-only, read-only and advisory. Returns the scanner's current
+        feed status, whether rules are being evaluated, the rules with their
+        thresholds, and the quote freshness of each watched instrument. See
+        the Market scanner tag for the staleness rule and the feed status
+        values.
+
+        **Access and order of checks.** (1) A tester session answers
+        `403 TESTER_ACCESS_DENIED` first. (2) While the owner market feed or
+        the scanner is disabled, every other caller gets `404 NOT_FOUND`.
+        (3) `401 UNAUTHENTICATED` without a valid session. (4)
+        `403 MARKET_OWNER_FORBIDDEN` for another account or a session
+        pending authenticator setup. Feed problems never fail this
+        operation: they are reported in `feed`.
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The scanner status.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerScannerStatus'
+        '401':
+          $ref: '#/components/responses/OwnerMarketUnauthenticated'
+        '403':
+          $ref: '#/components/responses/OwnerMarketForbidden'
+        '404':
+          $ref: '#/components/responses/OwnerScannerDisabled'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/market/owner/scanner/signals:
+    get:
+      operationId: listOwnerScannerSignals
+      tags: [Market scanner]
+      summary: List the owner market scanner's signals
+      description: |
+        Owner-only, read-only and advisory. Returns the signals of the
+        current run, newest first, one page at a time.
+
+        - Ordered by `seq`, newest first. Signals never change once recorded.
+        - `nextCursor` is null on the last page. Pass it as `cursor` with
+          the same `instrumentId` to read the next page. A cursor is opaque;
+          pages stay stable while new signals are recorded (they appear only
+          on a fresh first page). A malformed cursor, one used with a
+          different `instrumentId`, or one from an earlier run (a server
+          restart) returns `400 INVALID_REQUEST`; read the first page again.
+        - With `instrumentId`, only that instrument's `rule` signals are
+          returned; `feed` signals have no instrument and are left out.
+        - Only the newest 1,000 signals are kept, so a cursor can run past
+          the oldest kept signal; the page is then shorter or empty, with
+          `nextCursor` null.
+        - An empty first page means nothing has been flagged in this run;
+          see `getOwnerScannerStatus` for whether rules are running.
+
+        **Access and order of checks** as `getOwnerScannerStatus`, then
+        `400 INVALID_REQUEST` for bad parameters.
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - name: instrumentId
+          in: query
+          description: Only this instrument's signals.
+          schema:
+            $ref: '#/components/schemas/InstrumentId'
+        - name: cursor
+          in: query
+          description: The `nextCursor` of the previous page.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - name: limit
+          in: query
+          description: Most signals to return.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+      responses:
+        '200':
+          description: One page of signals.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerScannerSignalPage'
+        '400':
+          $ref: '#/components/responses/OwnerMarketInvalidRequest'
+        '401':
+          $ref: '#/components/responses/OwnerMarketUnauthenticated'
+        '403':
+          $ref: '#/components/responses/OwnerMarketForbidden'
+        '404':
+          $ref: '#/components/responses/OwnerScannerDisabled'
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/market/instruments:
@@ -4860,6 +5066,208 @@ components:
         truncated:
           type: boolean
           description: True when more instruments matched than were returned.
+    OwnerScannerFeedStatus:
+      description: Upstream feed state; see the Market scanner tag.
+      enum: [live, closed, stale, tokenExpired, disconnected]
+    OwnerScannerRuleId:
+      enum: [PRICE_MOVE, FAST_MOVE, DAY_RANGE_BREAK, WIDE_SPREAD, FEED_DEGRADED, FEED_RESTORED]
+    OwnerScannerStatus:
+      type: object
+      additionalProperties: false
+      required:
+        [source, role, runId, startedAt, asOf, session, feed, evaluating, staleAfterSeconds, rules, instruments]
+      properties:
+        source:
+          const: market
+        role:
+          const: advisory
+          description: The scanner only records signals; it cannot act.
+        runId:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Changes when the server restarts and the held signals are cleared.
+        startedAt:
+          type: string
+          format: date-time
+          description: When this run started.
+        asOf:
+          type: string
+          format: date-time
+          description: When the server computed this status.
+        session:
+          $ref: '#/components/schemas/MarketSession'
+        feed:
+          type: object
+          additionalProperties: false
+          required: [status, since, lastMessageAt]
+          properties:
+            status:
+              $ref: '#/components/schemas/OwnerScannerFeedStatus'
+            since:
+              type: [string, 'null']
+              format: date-time
+              description: When the scanner first saw this status in this run; null if not known.
+            lastMessageAt:
+              type: [string, 'null']
+              format: date-time
+              description: Server time of the last upstream message (tick or heartbeat); null before the first.
+        evaluating:
+          type: boolean
+          description: True while rules run, that is the feed is `live` during the regular session.
+        staleAfterSeconds:
+          type: integer
+          minimum: 1
+          maximum: 600
+        rules:
+          type: array
+          minItems: 4
+          items:
+            $ref: '#/components/schemas/OwnerScannerRule'
+        instruments:
+          type: array
+          minItems: 1
+          maxItems: 50
+          description: The watched instruments, in configured order.
+          items:
+            $ref: '#/components/schemas/OwnerScannerInstrument'
+    OwnerScannerRule:
+      type: object
+      additionalProperties: false
+      required: [id, description, threshold, unit, windowSeconds, cooldownSeconds]
+      properties:
+        id:
+          description: A quote rule; feed signals are not listed here.
+          enum: [PRICE_MOVE, FAST_MOVE, DAY_RANGE_BREAK, WIDE_SPREAD]
+        description:
+          type: string
+          minLength: 1
+          description: The rule in plain words with the current thresholds.
+        threshold:
+          type: number
+          minimum: 0
+        unit:
+          enum: [percent, bps]
+        windowSeconds:
+          type: [integer, 'null']
+          minimum: 1
+          description: Only for `FAST_MOVE`.
+        cooldownSeconds:
+          type: [integer, 'null']
+          minimum: 1
+          description: Null for `PRICE_MOVE`, which fires once per level instead.
+    OwnerScannerInstrument:
+      type: object
+      additionalProperties: false
+      required: [instrumentId, quoteState, quoteTimestamp, dataAgeMs, lastSignalAt]
+      properties:
+        instrumentId:
+          $ref: '#/components/schemas/InstrumentId'
+        quoteState:
+          enum: [fresh, stale, noData, unknown]
+        quoteTimestamp:
+          type: [string, 'null']
+          format: date-time
+          description: Exchange timestamp of the newest quote; null for `noData` and `unknown`.
+        dataAgeMs:
+          type: [integer, 'null']
+          minimum: 0
+          description: "`asOf - quoteTimestamp` in milliseconds, floored at 0; null when `quoteTimestamp` is null."
+        lastSignalAt:
+          type: [string, 'null']
+          format: date-time
+          description: "`observedAt` of this instrument's newest signal in this run."
+    OwnerScannerSignal:
+      type: object
+      additionalProperties: false
+      required:
+        [id, seq, kind, ruleId, instrumentId, direction, severity, reason, value, threshold, unit, windowSeconds, quote, quoteTimestamp, observedAt, dataAgeMs, feedStatus]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Unique across runs.
+        seq:
+          type: integer
+          minimum: 1
+          description: Order within the run, starting at 1.
+        kind:
+          enum: [rule, feed]
+          description: |
+            `rule`: a quote rule fired; instrument, quote and time fields are
+            set. `feed`: the feed status changed; instrument, direction,
+            value, threshold, unit, window, quote and quote time are null.
+        ruleId:
+          $ref: '#/components/schemas/OwnerScannerRuleId'
+        instrumentId:
+          oneOf:
+            - $ref: '#/components/schemas/InstrumentId'
+            - type: 'null'
+        direction:
+          enum: [up, down, null]
+          description: Null for `WIDE_SPREAD` and feed signals.
+        severity:
+          enum: [info, warning]
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 300
+          description: Why it was flagged, in plain words, with the numbers. Never advice to trade.
+        value:
+          type: [number, 'null']
+          description: The measured value, in `unit` (signed percent for moves, bps for spread; 0 for `DAY_RANGE_BREAK`).
+        threshold:
+          type: [number, 'null']
+          minimum: 0
+          description: The threshold (for `PRICE_MOVE`, the level reached) in `unit`.
+        unit:
+          enum: [percent, bps, null]
+        windowSeconds:
+          type: [integer, 'null']
+          minimum: 1
+          description: Only for `FAST_MOVE`.
+        quote:
+          description: The quote the rule read; null for feed signals.
+          oneOf:
+            - $ref: '#/components/schemas/OwnerQuote'
+            - type: 'null'
+        quoteTimestamp:
+          type: [string, 'null']
+          format: date-time
+          description: Exchange timestamp of `quote` (equal to `quote.asOf`); null for feed signals.
+        observedAt:
+          type: string
+          format: date-time
+          description: Server time the scanner evaluated the data and recorded the signal.
+        dataAgeMs:
+          type: [integer, 'null']
+          minimum: 0
+          description: "`observedAt - quoteTimestamp` in milliseconds, floored at 0; null for feed signals."
+        feedStatus:
+          $ref: '#/components/schemas/OwnerScannerFeedStatus'
+          description: Feed status at `observedAt`; always `live` for rule signals.
+    OwnerScannerSignalPage:
+      type: object
+      additionalProperties: false
+      required: [source, runId, items, nextCursor]
+      properties:
+        source:
+          const: market
+        runId:
+          type: string
+          minLength: 1
+          maxLength: 64
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/OwnerScannerSignal'
+        nextCursor:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 128
+          description: Null on the last page.
     OwnerMarketError:
       type: object
       required: [code, message, requestId]
@@ -6666,6 +7074,15 @@ components:
             $ref: '#/components/schemas/OwnerMarketError'
     OwnerMarketUnavailable:
       description: The upstream market source cannot serve the request right now.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OwnerMarketError'
+    OwnerScannerDisabled:
+      description: The owner market feed or the market scanner is not enabled on this server.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/XRequestId'

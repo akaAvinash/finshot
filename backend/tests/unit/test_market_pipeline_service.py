@@ -279,3 +279,41 @@ def _returning(contracts: list[OptionContract]) -> Any:
         return contracts
 
     return option_chain
+
+
+async def test_states_survive_rollovers_only_until_their_expiry() -> None:
+    from app.market.pipeline.shortlist import ContractState
+
+    clock = Clock()
+    pipeline, _ = make(clock, expiries=2)
+    source = pipeline._hub.source  # type: ignore[attr-defined]
+    weeks = [date(2026, 12, 8), date(2026, 12, 15), date(2026, 12, 22)]
+
+    def listed(expiry: date) -> list[OptionContract]:
+        return [
+            OptionContract(f"NFO:NIFTY{expiry:%y%m%d}{s}{k}", s, "NIFTY", expiry, float(s), k)
+            for s in range(24000, 25050, 50)
+            for k in ("CE", "PE")
+        ]
+
+    for week in weeks:
+        for contract in listed(week):
+            pipeline._states[contract.instrument_id] = ContractState(contract)
+
+    def expiries_held() -> set[date]:
+        return {s.contract.expiry for s in pipeline._states.values()}
+
+    source.option_chain = _returning(listed(weeks[0]) + listed(weeks[1]))
+    await pipeline.refresh_chains()
+    assert expiries_held() == set(weeks)  # nothing has expired yet
+
+    clock.now = T0 + timedelta(days=8)  # Wednesday after the first expiry
+    source.option_chain = _returning(listed(weeks[1]) + listed(weeks[2]))
+    kept = pipeline._states["NFO:NIFTY26121524500CE"]
+    await pipeline.refresh_chains()
+    assert expiries_held() == {weeks[1], weeks[2]}
+    assert pipeline._states["NFO:NIFTY26121524500CE"] is kept  # same state, same OI base
+
+    clock.now = T0 + timedelta(days=15)  # and after the second
+    await pipeline.refresh_chains()
+    assert expiries_held() == {weeks[2]}

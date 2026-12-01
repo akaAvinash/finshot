@@ -70,7 +70,7 @@ function overview(value: unknown): value is MarketOverview {
     && Array.isArray(value.quotes) && value.quotes.every(isMarketQuote) && isMarketSession(value.session);
 }
 
-function isOwnerQuote(value: unknown): value is OwnerQuote {
+export function isOwnerQuote(value: unknown): value is OwnerQuote {
   return isMarketObject(value) && isMarketTimestamp(value.asOf) && isMarketQuote(value);
 }
 

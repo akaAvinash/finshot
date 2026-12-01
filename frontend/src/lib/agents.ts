@@ -19,10 +19,13 @@ export const reasonLabels = {
 
 export const severityLabels = { info: "Info", warning: "Warning", critical: "Critical" } as const satisfies Record<AgentSeverity, string>;
 
-const time = new Intl.DateTimeFormat("en-IN", {
+const agentTimeOptions = {
   timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-});
+} satisfies Intl.DateTimeFormatOptions;
+const time = new Intl.DateTimeFormat("en-IN", agentTimeOptions);
+const timeWithSeconds = new Intl.DateTimeFormat("en-IN", { ...agentTimeOptions, second: "2-digit" });
 
-export function formatAgentTime(value: string) {
-  return `${time.format(new Date(value))} IST`;
+export function formatAgentTime(value: string, precision: "minute" | "second" = "minute") {
+  const formatter = precision === "second" ? timeWithSeconds : time;
+  return `${formatter.format(new Date(value))} IST`;
 }

@@ -179,6 +179,25 @@ test("searches old and new symbols, previews a live limit and preserves edits be
   await expect(page).toHaveURL(probeUrl);
 });
 
+test("keeps Buy enabled and the suggested price when the quote is 2 to 15 seconds old", async ({ page, request }) => {
+  expect((await request.post(`${fixture}/live/ready`)).status()).toBe(204);
+  await page.clock.install();
+  await signInStaging(page, "/login", ownerPhone);
+  const live = new LiveTestPage(page);
+  await live.open();
+  await live.verify();
+  await live.selectInstrument("ETERNAL", "ETERNAL");
+  await expect(live.startButton()).toBeEnabled();
+  await expect(live.maxPriceInput()).toHaveValue("10056");
+
+  await page.clock.fastForward(8000);
+  await expect(live.quote().locator("time")).toHaveText(/^(?:[3-9]|1[0-4])\.\d s$/);
+  await expect(live.startButton()).toBeEnabled();
+  await expect(live.maxPriceInput()).toHaveValue("10056");
+  await expect(page.getByText("= ₹100.56 per share", { exact: true })).toBeVisible();
+  expect(await (await request.get(`${fixture}/live/starts`)).json()).toEqual({ starts: 0, postAttempts: 0 });
+});
+
 test("blocks stale and closed quotes and shows the server's instrument rejection before any probe", async ({ page, request }) => {
   expect((await request.post(`${fixture}/live/restricted`)).status()).toBe(204);
   expect((await request.post(`${fixture}/market/stale`)).status()).toBe(204);
@@ -215,7 +234,7 @@ test("checks the quote again if it expires during arming", async ({ page, reques
     const response = await route.fetch();
     if (route.request().method() === "PUT" && response.ok()) {
       expect((await request.post(`${fixture}/market/closed`)).status()).toBe(204);
-      await page.clock.fastForward(2500);
+      await page.clock.fastForward(16_000);
     }
     await route.fulfill({ response });
   });

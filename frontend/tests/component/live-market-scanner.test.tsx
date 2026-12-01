@@ -12,8 +12,9 @@ const ok = (value: unknown) => Response.json(value);
 const fail = (status: number, code: string) => Response.json({ code }, { status });
 const signalList = () => within(screen.getByRole("region", { name: "Scanner signals" }));
 
-function mockScanner(handler: (url: URL) => Response) {
-  const fetch = vi.fn((path: string) => Promise.resolve(handler(new URL(path, "https://finshot.test"))));
+function mockScanner(handler: (url: URL, signal?: AbortSignal | null) => Response | Promise<Response>) {
+  const fetch = vi.fn((path: string, init?: RequestInit) =>
+    Promise.resolve(handler(new URL(path, "https://finshot.test"), init?.signal)));
   vi.stubGlobal("fetch", fetch);
   return fetch;
 }
@@ -101,6 +102,29 @@ describe("Live Market Scanner", () => {
     expect(signalList().getByText("No signals in this scanner run.")).toBeVisible();
   });
 
+  it("marks an aging quote stale before the next poll and preserves missing quote states", async () => {
+    const status = scannerStatus();
+    status.instruments.push({
+      instrumentId: "NSE:UNLISTED", quoteState: "unknown", quoteTimestamp: null, dataAgeMs: null, lastSignalAt: null,
+    });
+    const fetch = mockScanner(({ pathname }) => ok(pathname === statusPath ? status : scannerPage()));
+    await mount();
+
+    const watched = within(screen.getByRole("region", { name: "Watched instruments" }));
+    const [stock, index, unknown] = watched.getAllByRole("listitem").map((row) => within(row));
+    await advance(3000);
+    expect(stock.getByText("15 s ago")).toBeVisible();
+    expect(stock.getByText("Fresh")).toBeVisible();
+
+    await advance(1000);
+    expect(stock.getByText("16 s ago")).toBeVisible();
+    expect(stock.getByText("Stale")).toBeVisible();
+    expect(stock.queryByText("Fresh")).not.toBeInTheDocument();
+    expect(index.getByText("No quote yet")).toBeVisible();
+    expect(unknown.getByText("Unknown instrument")).toBeVisible();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it.each([["closed", "Idle"], ["stale", "Stale"], ["disconnected", "Stale"]] as const)(
     "uses the %s feed state for the scanner stage status",
     async (feed, label) => {
@@ -166,6 +190,49 @@ describe("Live Market Scanner", () => {
     await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
     expect(fetch).toHaveBeenCalledTimes(4);
     await advance();
+    expect(fetch).toHaveBeenCalledTimes(6);
+  });
+
+  it("discards a late response from a poll interrupted by hiding the tab", async () => {
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const firstStatus = Promise.withResolvers<Response>();
+    const firstSignals = Promise.withResolvers<Response>();
+    const interrupted: AbortSignal[] = [];
+    let requestCount = 0;
+    const fetch = mockScanner(({ pathname }, signal) => {
+      if (requestCount++ < 2) {
+        if (signal) interrupted.push(signal);
+        return pathname === statusPath ? firstStatus.promise : firstSignals.promise;
+      }
+      return ok(pathname === statusPath ? scannerStatus("run-2") : scannerPage([ruleSignal(2, "run-2")], null, "run-2"));
+    });
+
+    await mount();
+    expect(screen.getByText("Loading scanner…")).toBeVisible();
+    expect(interrupted).toHaveLength(2);
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(interrupted.every((signal) => signal.aborted)).toBe(true);
+    await advance(5000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    hidden.mockReturnValue(false);
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(signalList().getByText(ruleSignal(2, "run-2").reason)).toBeVisible();
+
+    await advance(1000);
+    // These responses deliberately ignore abort and complete after the resumed poll.
+    await act(async () => {
+      firstStatus.resolve(ok(scannerStatus()));
+      firstSignals.resolve(ok(scannerPage([ruleSignal(1)])));
+    });
+    expect(signalList().getByText(ruleSignal(2, "run-2").reason)).toBeVisible();
+    expect(signalList().queryByText(ruleSignal(1).reason)).not.toBeInTheDocument();
+
+    await advance(4000);
+    expect(fetch).toHaveBeenCalledTimes(6);
+    await advance(1000);
     expect(fetch).toHaveBeenCalledTimes(6);
   });
 

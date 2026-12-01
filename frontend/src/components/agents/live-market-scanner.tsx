@@ -88,17 +88,21 @@ function ScannerReadout({ snapshot, now }: { snapshot: OwnerScannerSnapshot; now
     <section aria-labelledby="live-scanner-instruments" className="space-y-2">
       <h3 id="live-scanner-instruments" className="text-sm font-semibold">Watched instruments</h3>
       <ul className="divide-y divide-border rounded-lg border border-border">
-        {status.instruments.map(({ instrumentId, quoteState, quoteTimestamp, lastSignalAt }) => <li key={instrumentId}
-          className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2 text-sm">
-          <div className="flex grow flex-wrap items-baseline gap-x-2"><InstrumentLabel id={instrumentId} /></div>
-          <Status tone={quoteState === "fresh" ? "positive" : "neutral"}>{quoteLabels[quoteState]}</Status>
-          <span className="text-xs text-muted-foreground">
-            Quote {quoteTimestamp ? <DataAge at={quoteTimestamp} now={now} /> : "unavailable"}
-          </span>
-          <span className="text-xs text-muted-foreground">
-            Last signal {lastSignalAt ? <time dateTime={lastSignalAt}>{formatAgentTime(lastSignalAt)}</time> : "—"}
-          </span>
-        </li>)}
+        {status.instruments.map(({ instrumentId, quoteState, quoteTimestamp, lastSignalAt }) => {
+          const freshness = quoteState === "fresh" && quoteTimestamp &&
+            now - Date.parse(quoteTimestamp) > status.staleAfterSeconds * 1000 ? "stale" : quoteState;
+
+          return <li key={instrumentId} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2 text-sm">
+            <div className="flex grow flex-wrap items-baseline gap-x-2"><InstrumentLabel id={instrumentId} /></div>
+            <Status tone={freshness === "fresh" ? "positive" : "neutral"}>{quoteLabels[freshness]}</Status>
+            <span className="text-xs text-muted-foreground">
+              Quote {quoteTimestamp ? <DataAge at={quoteTimestamp} now={now} /> : "unavailable"}
+            </span>
+            <span className="text-xs text-muted-foreground">
+              Last signal {lastSignalAt ? <time dateTime={lastSignalAt}>{formatAgentTime(lastSignalAt)}</time> : "—"}
+            </span>
+          </li>;
+        })}
       </ul>
     </section>
     <details className="rounded-lg border border-border px-3 py-2">

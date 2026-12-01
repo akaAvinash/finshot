@@ -182,7 +182,9 @@ suggests an order. Agents 2 to 4 report `notBuilt`.
 
 The universe (underlyings x expiries x (2 x strikes + 1) x 2) must be at most 3,000
 contracts; a larger setting stops the server at startup, it is never trimmed. The
-default is 252. With Kite, the option chain comes from the NFO instrument list,
+default is 252. The whole shared connection is checked too: the universe, the
+underlyings, the scanner's instruments and 100 for each other stream slot
+(`MARKET_STREAM_MAX_CONNECTIONS` - 2) must together stay at or under 3,000. With Kite, the option chain comes from the NFO instrument list,
 downloaded once a session day (memory only), and the window re-centres when another
 strike becomes the nearest to the index price. Option ticks use full mode, which
 carries open interest. The mock feed lists synthetic weekly contracts (MOCK prices).

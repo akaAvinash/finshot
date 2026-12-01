@@ -361,7 +361,9 @@ class KiteTickSource:
         self._options = options
         self._option_tokens = {c.instrument_id: c.token for c in options}
         self._index_tokens_rebuilt()
-        self._options_key = key
+        # Cached for the day only when every name is covered; a partial list
+        # is used but downloaded again on the next call.
+        self._options_key = key if {c.name for c in options} >= names else None
         return options
 
     def _token_of(self, instrument_id: str) -> int | None:

@@ -316,3 +316,16 @@ def test_market_pipeline_refuses_a_universe_over_the_connection_limit(
                 "market_scanner_option_strikes_each_side": 50,
             }
         )
+
+
+def test_market_pipeline_counts_the_whole_shared_connection(make_settings: SettingsFactory) -> None:
+    # 3 x 4 x 101 x 2 = 2,424 contracts + 3 underlyings + 1 scanner id + 3 x 100
+    # for the other owner connections = 2,728: allowed.
+    wide = {
+        "market_scanner_option_expiries": 4,
+        "market_scanner_option_strikes_each_side": 50,
+    }
+    make_settings(**{**PIPELINE_ON, **wide})
+    # Ten owner connections add 800: 3,228 is over the limit, refused.
+    with pytest.raises(ValidationError, match="would carry 3228 instruments"):
+        make_settings(**{**PIPELINE_ON, **wide, "market_stream_max_connections": 10})

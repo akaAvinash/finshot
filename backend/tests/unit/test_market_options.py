@@ -111,3 +111,16 @@ def test_without_a_price_nothing_is_watched() -> None:
 def test_universe_size_counts_calls_and_puts() -> None:
     assert universe_size(3, 2, 10) == 252
     assert universe_size(5, 4, 50) == 4040
+
+
+def test_parse_drops_non_finite_strikes() -> None:
+    text = HEADER + "".join(
+        [
+            row(1, "NIFTY25DECNANCE", "NIFTY", "2025-12-30", "nan", "CE"),
+            row(2, "NIFTY25DECINFCE", "NIFTY", "2025-12-30", "inf", "CE"),
+            row(3, "NIFTY25DEC24500CE", "NIFTY", "2025-12-30", "24500", "CE"),
+        ]
+    )
+    assert [c.instrument_id for c in parse_nfo_options(text, {"NIFTY"})] == [
+        "NFO:NIFTY25DEC24500CE"
+    ]

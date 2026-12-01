@@ -16,7 +16,11 @@ from urllib.parse import urlsplit
 from pydantic import Field, PostgresDsn, RedisDsn, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from app.market.options import KITE_CONNECTION_LIMIT, OPTION_UNDERLYINGS, universe_size
+from app.market.options import (
+    KITE_CONNECTION_LIMIT,
+    OPTION_UNDERLYINGS,
+    universe_size,
+)
 
 
 class Environment(StrEnum):
@@ -611,6 +615,18 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"the options universe would watch {size} contracts; "
                 f"the limit is {KITE_CONNECTION_LIMIT} per connection"
+            )
+        # Everything shares one upstream connection: the scanner's ids, the
+        # options universe with its underlyings, and up to 100 instruments on
+        # each remaining owner connection (the scanner and the pipeline hold
+        # one slot each).
+        interactive = (self.market_stream_max_connections - 2) * 100
+        total = size + len(underlyings) + len(self.market_scanner_instruments) + interactive
+        if total > KITE_CONNECTION_LIMIT:
+            raise ValueError(
+                f"at full use the shared market connection would carry {total} instruments; "
+                f"the limit is {KITE_CONNECTION_LIMIT}. Lower the options universe or "
+                "MARKET_STREAM_MAX_CONNECTIONS"
             )
         return self
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -84,7 +85,7 @@ def parse_nfo_options(csv_text: str, names: Iterable[str]) -> list[OptionContrac
             )
         except (KeyError, ValueError):
             continue
-        if strike <= 0:
+        if not math.isfinite(strike) or strike <= 0:
             continue
         contracts[instrument_id] = contract
     return sorted(contracts.values(), key=lambda c: c.instrument_id)

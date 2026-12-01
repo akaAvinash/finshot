@@ -142,10 +142,12 @@ class OptionsPipeline:
                             for tick in subscriber.take().values():
                                 self.on_tick(tick)
                             if self._clock() >= next_cycle:
-                                self.cycle()
+                                # Set before the cycle runs, so a failing cycle
+                                # still waits a full cycle before the next try.
                                 next_cycle = self._clock() + timedelta(
                                     seconds=self._config.cycle_seconds
                                 )
+                                self.cycle()
                         except Exception as exc:  # keep running; never log tick contents
                             logger.warning(
                                 "market_pipeline_step_failed", error_type=type(exc).__name__
@@ -177,8 +179,21 @@ class OptionsPipeline:
             if underlying is not None:
                 chains[underlying].append(contract)
         self._chains = chains
-        self._chain_day = today
+        missing = [u for u, listed in chains.items() if not listed]
+        if missing:
+            # Keep what loaded, but try again on the next pass instead of
+            # treating the day as done with an underlying uncovered.
+            logger.warning("market_pipeline_chain_incomplete", underlyings=missing)
+        else:
+            self._chain_day = today
+        # Expired contracts go; unexpired ones keep their open-interest base.
+        self._states = {
+            instrument_id: state
+            for instrument_id, state in self._states.items()
+            if state.contract.expiry >= today
+        }
         for underlying in self._config.underlyings:
+            self._windows.pop(underlying, None)  # a new chain always re-selects
             self._recentre(underlying)
         self._chain_version += 1
 
@@ -200,8 +215,8 @@ class OptionsPipeline:
             strikes_each_side=self._config.strikes_each_side,
         )
         held = self._windows.get(underlying)
-        if held is not None and held.centres == window.centres and held.expiries == window.expiries:
-            return  # same strikes: keep the subscription as it is
+        if held == window:
+            return  # same contracts: keep the subscription as it is
         self._windows[underlying] = window
         for contract in window.contracts:
             self._states.setdefault(contract.instrument_id, ContractState(contract))

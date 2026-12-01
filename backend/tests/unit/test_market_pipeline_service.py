@@ -224,3 +224,58 @@ async def test_older_and_future_ticks_are_ignored(seconds: int) -> None:
     pipeline.on_tick(option_tick("NIFTY26DEC24500CE", 150.0, clock() + timedelta(seconds=seconds)))
     state = pipeline._states["NFO:NIFTY26DEC24500CE"]
     assert state.latest is not None and state.latest.price == 103.0
+
+
+async def test_a_refreshed_chain_with_more_strikes_widens_the_window() -> None:
+    clock = Clock()
+    pipeline, _ = make(clock, strikes_each_side=3)
+    source = pipeline._hub.source  # type: ignore[attr-defined]
+    narrow = [c for c in chain() if c.strike <= 24550]
+    source.option_chain = _returning(narrow)
+    await pipeline.refresh_chains()
+    pipeline.on_tick(index_tick(24510.0, clock()))
+    assert "NFO:NIFTY26DEC24550CE" in pipeline.wanted_ids()
+    assert "NFO:NIFTY26DEC24600CE" not in pipeline.wanted_ids()
+    source.option_chain = _returning(chain())  # same centre, more strikes above
+    pipeline._chain_day = None
+    await pipeline.refresh_chains()
+    assert "NFO:NIFTY26DEC24650CE" in pipeline.wanted_ids()
+
+
+async def test_expired_contracts_are_dropped_and_live_ones_keep_their_oi_base() -> None:
+    clock = Clock()
+    pipeline, _ = await ready(clock)
+    gone = OptionContract("NFO:NIFTY26NOV24500CE", 9, "NIFTY", date(2026, 11, 24), 24500.0, "CE")
+    from app.market.pipeline.shortlist import ContractState
+
+    pipeline._states[gone.instrument_id] = ContractState(gone)
+    pipeline.on_tick(option_tick("NIFTY26DEC24500CE", 103.0, clock()))
+    base_at = pipeline._states["NFO:NIFTY26DEC24500CE"].oi_base_at
+    pipeline._chain_day = None
+    await pipeline.refresh_chains()
+    assert gone.instrument_id not in pipeline._states
+    assert pipeline._states["NFO:NIFTY26DEC24500CE"].oi_base_at == base_at
+
+
+async def test_an_incomplete_chain_is_used_and_loaded_again() -> None:
+    clock = Clock()
+    pipeline, _ = make(clock, underlyings=("NSE:NIFTY50", "NSE:BANKNIFTY"))
+    source = pipeline._hub.source  # type: ignore[attr-defined]
+
+    async def nifty_only(names: frozenset[str]) -> list[OptionContract]:
+        source.calls += 1
+        return chain()
+
+    source.option_chain = nifty_only
+    await pipeline.refresh_chains()
+    await pipeline.refresh_chains()
+    assert source.calls == 2  # BANKNIFTY missing: not treated as loaded for the day
+    pipeline.on_tick(index_tick(24510.0, clock()))
+    assert len(pipeline.wanted_ids()) == 2 + 5 * 2
+
+
+def _returning(contracts: list[OptionContract]) -> Any:
+    async def option_chain(names: frozenset[str]) -> list[OptionContract]:
+        return contracts
+
+    return option_chain

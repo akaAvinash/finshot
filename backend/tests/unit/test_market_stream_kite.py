@@ -271,7 +271,7 @@ NFO_CSV = (
 
 def option_packet(oi: int) -> bytes:
     quote = [NFO_TOKEN, 10350, 75, 10300, 150_000, 1, 2, 9000, 11000, 8900, 9500]
-    extra = struct.pack(">5I", STAMP - 1, oi, oi, oi, STAMP)
+    extra = struct.pack(">5I", STAMP - 1, oi, oi + 7_000, max(oi - 5_000, 0), STAMP)
     return struct.pack(">11I", *quote) + extra + b"\x00" * 120
 
 
@@ -306,3 +306,12 @@ async def test_an_empty_option_list_is_unavailable(tmp_path: Path) -> None:
     source = kite_source(tmp_path, Recorder())
     with pytest.raises(SourceUnavailableError):
         await source.option_chain(frozenset({"BANKNIFTY"}))
+
+
+async def test_a_partial_option_list_is_used_but_not_cached(tmp_path: Path) -> None:
+    recorder = Recorder()
+    source = kite_source(tmp_path, recorder)
+    contracts = await source.option_chain(frozenset({"NIFTY", "BANKNIFTY"}))
+    assert [c.name for c in contracts] == ["NIFTY"]
+    await source.option_chain(frozenset({"NIFTY", "BANKNIFTY"}))
+    assert [r.url.path for r in recorder.requests].count("/instruments/NFO") == 2

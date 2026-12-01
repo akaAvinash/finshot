@@ -1,0 +1,28 @@
+.heartbeat {
+  stroke-dasharray: 12 100;
+  filter: drop-shadow(0 0 5px var(--gold-highlight));
+  animation: heartbeat-trace 4.5s cubic-bezier(0.4, 0, 0.3, 1) infinite;
+}
+
+@keyframes heartbeat-trace {
+  from {
+    stroke-dashoffset: 12;
+    opacity: 0;
+  }
+
+  12%, 85% {
+    opacity: 0.9;
+  }
+
+  to {
+    stroke-dashoffset: -100;
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .heartbeat {
+    display: none;
+    animation: none;
+  }
+}

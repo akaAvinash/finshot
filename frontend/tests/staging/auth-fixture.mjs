@@ -228,24 +228,8 @@ createServer(async (request, response) => {
     return json(response, ...result, { "Cache-Control": "no-store" });
   }
 
-  if (request.method === "GET" && url.pathname.startsWith("/api/v1/market/owner/")) {
-    if (clientIp !== fixtureAddresses.get("primary") || Object.keys(cookies).some((name) => name !== sessionName) ||
-        request.headers.authorization || request.headers.origin || request.headers["x-csrf-token"]) {
-      return error(response, 400, "UNEXPECTED_HEADERS");
-    }
-    if (!session) return error(response, 401, "UNAUTHENTICATED");
-    if (session.phone === testerNumber) return error(response, 403, "TESTER_ACCESS_DENIED");
-    if (session.phone !== ownerNumber) return error(response, 403, "MARKET_OWNER_FORBIDDEN");
-    if (url.pathname.endsWith("/instruments")) {
-      return json(response, ...probeInstruments(url.searchParams.get("query"), url.searchParams.get("limit")));
-    }
-    if (url.pathname.endsWith("/quotes")) {
-      return json(response, ...probeQuotes(url.searchParams.get("instrumentIds"), marketMode));
-    }
-    return error(response, 404, "NOT_FOUND");
-  }
-
   const marketRead = request.method === "GET" && url.pathname.startsWith("/api/v1/market/");
+  const ownerMarketRead = marketRead && url.pathname.startsWith("/api/v1/market/owner/");
   const workspaceRead = request.method === "GET" && (workspaceReads.has(url.pathname) || url.pathname.startsWith("/api/v1/backtests/preview/runs/") ||
     /^\/api\/v1\/broker-connections\/[^/]+\/portfolio$/.test(url.pathname));
   const workspaceCommand = (request.method === "POST" && (workspaceCommands.has(url.pathname) ||
@@ -255,11 +239,24 @@ createServer(async (request, response) => {
     if (clientIp !== fixtureAddresses.get("primary") || request.headers["x-tradeo-client-ip"] || request.headers["x-tradeo-ingress-token"]) {
       return error(response, 400, "UNEXPECTED_HEADERS");
     }
-    const allowedCookies = marketRead ? [] : workspaceCommand ? [sessionName, csrfName] : [sessionName];
+    const allowedCookies = marketRead && !ownerMarketRead ? [] : workspaceCommand ? [sessionName, csrfName] : [sessionName];
     if (Object.keys(cookies).some((name) => !allowedCookies.includes(name))) return error(response, 400, "UNEXPECTED_HEADERS");
     if (marketRead) {
       if (request.headers.authorization || request.headers.origin || request.headers["x-csrf-token"]) {
         return error(response, 400, "UNEXPECTED_HEADERS");
+      }
+      if (ownerMarketRead) {
+        if (!session) return error(response, 401, "UNAUTHENTICATED");
+        if (session.phone === testerNumber) return error(response, 403, "TESTER_ACCESS_DENIED");
+        if (session.phone !== ownerNumber || !accountRows.get(session.phone).totpEnabled) return error(response, 403, "MARKET_OWNER_FORBIDDEN");
+        if (marketMode === "unavailable") return error(response, 503, "MARKET_DATA_UNAVAILABLE");
+        if (url.pathname === "/api/v1/market/owner/instruments") {
+          return json(response, ...probeInstruments(url.searchParams.get("query"), url.searchParams.get("limit")));
+        }
+        if (url.pathname === "/api/v1/market/owner/quotes") {
+          return json(response, ...probeQuotes(url.searchParams.get("instrumentIds"), marketMode));
+        }
+        return error(response, 404, "NOT_FOUND");
       }
       if (marketMode === "unavailable") return error(response, 503, "MARKET_DATA_UNAVAILABLE");
       if (url.pathname === "/api/v1/market/overview") {

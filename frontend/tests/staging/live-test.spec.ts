@@ -77,6 +77,8 @@ test("requires the confirmed owner and keeps the kill switch available with the 
     const ownerLive = new LiveTestPage(owner);
     await ownerLive.open();
     await expect(ownerLive.heading()).toBeVisible();
+    await expect(owner.getByRole("banner").getByText("Live orders", { exact: true })).toBeVisible();
+    await expect(owner.getByText("Paper session", { exact: true })).toHaveCount(0);
     await ownerLive.verify();
     await ownerLive.selectInstrument();
     await ownerLive.startButton().click();

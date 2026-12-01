@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { marketDataClient, type MarketMode } from "@/lib/api/market-client";
 import type { MarketChartScenario } from "@/lib/api/market-mock";
 import type { Instrument, MarketCandles, MarketOverview, MarketSource, MarketTimeframe } from "@/lib/api/market-types";
@@ -10,25 +10,23 @@ export type MarketSnapshot = { instruments: Instrument[]; catalogSource: MarketS
 
 export type ChartRequest = { instrumentId: string; timeframe: MarketTimeframe; scenario: MarketChartScenario };
 
-export function useMarketSnapshot(mode: MarketMode) {
-  const [snapshot, setSnapshot] = useState<Result<MarketSnapshot>>({ status: "loading" });
+function useMarketRequest<T>(read: (signal: AbortSignal) => Promise<T>, enabled: boolean) {
+  const [snapshot, setSnapshot] = useState<Result<T>>({ status: "loading" });
   const [revision, setRevision] = useState(0);
 
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
-    const options = { signal: controller.signal };
-    const client = marketDataClient(mode);
-
-    Promise.all([client.getInstruments(options), client.getMarketOverview(options)])
-      .then(([{ instruments, source }, overview]) => {
-        if (!options.signal.aborted) setSnapshot({ status: "ready", data: { instruments, catalogSource: source, overview } });
+    read(controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) setSnapshot({ status: "ready", data });
       })
       .catch(() => {
-        if (!options.signal.aborted) setSnapshot({ status: "error" });
+        if (!controller.signal.aborted) setSnapshot({ status: "error" });
       });
 
     return () => controller.abort();
-  }, [mode, revision]);
+  }, [enabled, read, revision]);
 
   function retry() {
     setSnapshot({ status: "loading" });
@@ -36,6 +34,23 @@ export function useMarketSnapshot(mode: MarketMode) {
   }
 
   return { snapshot, retry };
+}
+
+export function useMarketSnapshot(mode: MarketMode, enabled = true) {
+  const read = useCallback(async (signal: AbortSignal): Promise<MarketSnapshot> => {
+    const client = marketDataClient(mode);
+    const [{ instruments, source }, overview] = await Promise.all([
+      client.getInstruments({ signal }), client.getMarketOverview({ signal }),
+    ]);
+    return { instruments, catalogSource: source, overview };
+  }, [mode]);
+  return useMarketRequest(read, enabled);
+}
+
+export function useStreamDemoCatalog(enabled: boolean) {
+  const read = useCallback((signal: AbortSignal) => marketDataClient("staging").getInstruments({ signal }), []);
+  const { snapshot, retry } = useMarketRequest(read, enabled);
+  return { catalog: snapshot, retryCatalog: retry };
 }
 
 export function useMarketCandles(request: ChartRequest, mode: MarketMode, instrumentId: string, enabled = true): Result<MarketCandles> {

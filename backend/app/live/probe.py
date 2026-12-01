@@ -41,6 +41,10 @@ SELL_COMPLETE_SECONDS = 5.0
 # After giving up on a buy, keep looking this long for a late fill, to alert the owner.
 LATE_FILL_WATCH_SECONDS = 900.0
 _POLL_SECONDS = 0.05
+# IOC limit buffer in basis points around the quote the order is priced from. A bare
+# limit at the quote only fills if the price is unchanged 100-200 ms later, which
+# fast stocks rarely are. The exchange still fills at the best available price.
+IOC_BUFFER_BPS = 50
 _LATE_POLL_SECONDS = 5.0
 
 Alert = Callable[[str, dict[str, object]], None]
@@ -222,7 +226,11 @@ class LiveProbeService:
             instrument_id=body.instrument_id,
             side="BUY",
             quantity=body.quantity,
-            limit_price_paise=quote.ask_paise,
+            limit_price_paise=_buy_limit(
+                quote.ask_paise,
+                body.max_buy_price_paise,
+                self._orders._settings.live_tick_size_paise,
+            ),
             product="MIS",
             validity="IOC",
         )
@@ -478,7 +486,9 @@ class LiveProbeService:
             instrument_id=order.instrument_id,
             side="SELL",
             quantity=sell_qty,
-            limit_price_paise=quote.bid_paise,  # no price floor: an exit is never price-blocked
+            # No price floor: an exit is never price-blocked. The limit sits a little
+            # below the bid so an IOC still fills when the bid moves while it travels.
+            limit_price_paise=_sell_limit(quote.bid_paise, orders._settings.live_tick_size_paise),
             product="MIS",
             validity="IOC",
         )
@@ -711,6 +721,23 @@ _CANCEL_CODES = {
     "holding": "EXIT_NOT_DISPATCHED",
     "selling": "SELL_OUTCOME_UNKNOWN",
 }
+
+
+def _buy_limit(ask_paise: int, max_buy_paise: int, tick_paise: int) -> int:
+    """The buy limit: the ask plus a small buffer, rounded up to a tick, never above
+    the caller's maximum buy price (the ask itself is already known to be within it)."""
+    padded = -(-ask_paise * (10_000 + IOC_BUFFER_BPS) // 10_000)  # ceil
+    padded = -(-padded // tick_paise) * tick_paise
+    cap = max_buy_paise // tick_paise * tick_paise  # never above the maximum, on a tick
+    return max(ask_paise, min(padded, cap))
+
+
+def _sell_limit(bid_paise: int, tick_paise: int) -> int:
+    """The exit limit: the bid less a small buffer, rounded down to a tick, at least one
+    tick so it stays a valid price."""
+    padded = bid_paise * (10_000 - IOC_BUFFER_BPS) // 10_000
+    padded = padded // tick_paise * tick_paise
+    return max(tick_paise, min(padded, bid_paise))
 
 
 def _us(nanoseconds: int) -> int:

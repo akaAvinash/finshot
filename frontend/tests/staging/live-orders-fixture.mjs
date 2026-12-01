@@ -24,7 +24,7 @@ export function probeQuotes(instrumentIds, mode) {
   if (mode === "unavailable") return error(503, "MARKET_DATA_UNAVAILABLE");
   const currentTime = Date.now();
   const price = (prices.get(id) ?? 0) + (mode === "moving" && id === "NSE:ETERNAL" ? 1.25 : 0);
-  const asOf = new Date(currentTime - (mode === "stale" ? 10_000 : 0)).toISOString();
+  const asOf = new Date(currentTime - (mode === "stale" ? 30_000 : 0)).toISOString();
   return [200, {
     source: "market", unknown: price ? [] : [id],
     session: {

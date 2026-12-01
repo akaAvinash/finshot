@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
 import { signInStaging } from "./staging-helpers";
 
 const fixture = "http://127.0.0.1:3102/__fixture";
@@ -276,6 +276,7 @@ test("shows read-only agent health and pages server events without enabling comm
   await page.goto("/agents");
   const health = page.getByRole("region", { name: "Agent health" });
   await expect(health).toContainText("Degraded");
+  await expect(page.getByRole("region", { name: "Live Market Scanner" })).toHaveCount(0);
   await expect(health).toContainText("The latest evaluated data is stale.");
   await expect(page.getByText("A large move was observed in the demo replay.")).toBeVisible();
   await page.getByRole("button", { name: "Older events" }).click();
@@ -285,4 +286,47 @@ test("shows read-only agent health and pages server events without enabling comm
   await expect(page.getByText(/acknowledging or dismissing items are unavailable/)).toBeVisible();
   expect((await context.request.post("/api/v1/agents/events")).status()).toBe(405);
   expect((await context.request.get("/api/v1/agents/events?userId=other")).status()).toBe(400);
+});
+
+test("shows the owner the Zerodha feed status separately from scanner signals and paper activity", async ({ page }) => {
+  const subscriptions: WebSocketRoute[] = [];
+  await page.routeWebSocket(/\/api\/v1\/market\/stream\?instrumentIds=/, (socket) => {
+    if (new URL(socket.url()).searchParams.get("instrumentIds") === "NSE:NIFTY50") subscriptions.push(socket);
+  });
+  await signInStaging(page, "/agents", "98765 43227");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/agents");
+
+  const scanner = page.getByRole("region", { name: "Live Market Scanner" });
+  const signals = scanner.getByRole("region", { name: "Scanner signals" });
+  await expect(scanner.getByText("Connecting to live prices…")).toBeVisible();
+  await expect(signals.getByText("Awaiting live signals from the scanner service.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Advisory activity" })).toContainText("A large move was observed in the demo replay.");
+  await expect(scanner).not.toContainText("demo replay");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  await expect.poll(() => subscriptions.length).toBe(1);
+
+  const asOf = await page.evaluate(() => new Date().toISOString());
+  const socket = subscriptions[0];
+  const session = {
+    exchange: "NSE", timezone: "Asia/Kolkata", status: "open",
+    opensAt: "2026-12-01T03:45:00Z", closesAt: "2026-12-01T10:00:00Z",
+  };
+  socket.send(JSON.stringify({
+    type: "snapshot", source: "market", session, unknown: [],
+    quotes: [{
+      instrumentId: "NSE:NIFTY50", price: 25_900, previousClose: 25_890, change: 10, changePercent: 0.04,
+      open: 25_885, low: 25_881, high: 25_911, volume: null, trend: "up", asOf,
+    }],
+  }));
+  await expect(scanner.getByText("Live quotes", { exact: true })).toBeVisible();
+  await expect(signals).toContainText("Awaiting live signals from the scanner service.");
+
+  socket.send(JSON.stringify({ type: "status", state: "stale", sentAt: asOf }));
+  await expect(scanner.getByText("Stale quotes", { exact: true })).toBeVisible();
+  socket.send(JSON.stringify({ type: "status", state: "unavailable", reason: "brokerSessionEnded", sentAt: asOf }));
+  await expect(scanner.getByText("Zerodha session ended.")).toBeVisible();
+  await expect(scanner.getByRole("link", { name: "Reconnect in Brokers" })).toHaveAttribute("href", "/brokers");
+  await expect(scanner.getByText(/Latest quote/)).toHaveCount(0);
+  await expect(signals.getByRole("listitem")).toHaveCount(0);
 });

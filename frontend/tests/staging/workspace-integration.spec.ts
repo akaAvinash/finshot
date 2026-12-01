@@ -3,6 +3,7 @@ import { ruleSignal, scannerPage, scannerStatus } from "../fixtures/owner-scanne
 import { signInStaging } from "./staging-helpers";
 
 const fixture = "http://127.0.0.1:3102/__fixture";
+const ownerRoutes = ["market/owner/scanner", "market/owner/scanner/signals", "market/owner/pipeline", "market/owner/scanner/shortlist"];
 
 async function createDraft(page: Page, name: string) {
   await page.goto("/strategies");
@@ -270,7 +271,7 @@ test("shows the request ID and reconciles an unconfirmed backtest before offerin
 });
 
 test("shows read-only agent health and pages server events without enabling commands", async ({ page, context, request }) => {
-  for (const path of ["backtests/preview", "agents", "agents/health", "agents/events", "market/owner/scanner", "market/owner/scanner/signals"]) {
+  for (const path of ["backtests/preview", "agents", "agents/health", "agents/events", ...ownerRoutes]) {
     expect((await request.get(`/api/v1/${path}`)).status()).toBe(401);
   }
   await signInStaging(page);
@@ -288,10 +289,14 @@ test("shows read-only agent health and pages server events without enabling comm
   await expect(page.getByText(/acknowledging or dismissing items are unavailable/)).toBeVisible();
   expect((await context.request.post("/api/v1/agents/events")).status()).toBe(405);
   expect((await context.request.get("/api/v1/agents/events?userId=other")).status()).toBe(400);
-  expect((await context.request.get("/api/v1/market/owner/scanner")).status()).toBe(403);
+  for (const path of ownerRoutes) {
+    const denied = await context.request.get(`/api/v1/${path}`);
+    expect(denied.status()).toBe(403);
+    expect(await denied.json()).toMatchObject({ code: "MARKET_OWNER_FORBIDDEN" });
+  }
 });
 
-test("shows the owner advisory pipeline with responsive connections and read-only scanner details", async ({ page, context }) => {
+test("shows the owner advisory pipeline with responsive connections and read-only scanner details", async ({ page, context, request }) => {
   const api = "/api/v1/market/owner/scanner";
   await signInStaging(page, "/agents", "98765 43227");
   await page.setViewportSize({ width: 390, height: 844 });
@@ -306,6 +311,15 @@ test("shows the owner advisory pipeline with responsive connections and read-onl
   await page.goto("/agents");
   const scanner = page.getByRole("region", { name: "Scanner details" });
   await expect(scanner.getByText("Market scanner is not enabled.")).toBeVisible();
+  await expect(page.getByText("The options pipeline is off.")).toBeVisible();
+  expect((await request.post(`${fixture}/options-pipeline/enable`)).status()).toBe(204);
+  for (const path of ownerRoutes.slice(2)) {
+    const ready = await context.request.get(`/api/v1/${path}`);
+    expect(ready.status()).toBe(200);
+    expect(await ready.json()).toMatchObject({ source: "market", role: "advisory" });
+    expect((await context.request.get(`/api/v1/${path}?limit=1`)).status()).toBe(400);
+    expect((await context.request.post(`/api/v1/${path}`)).status()).toBe(405);
+  }
   await page.route(`**${api}`, (route) => route.fulfill({ json: scannerStatus("run-1", "tokenExpired") }));
   await page.route(`**${api}/signals?*`, (route) => route.fulfill({ json: scannerPage([ruleSignal(1)]) }));
   await page.reload();
@@ -316,11 +330,13 @@ test("shows the owner advisory pipeline with responsive connections and read-onl
   await expect(pipeline.getByRole("heading", { level: 3 })).toHaveText([
     "1. Market Scanner", "2. Market Trend", "3. Options Selector", "4. Execution Signal", "5. Controller",
   ]);
-  await expect(pipeline.getByText("Not built yet", { exact: true })).toHaveCount(4);
+  await expect(pipeline.getByText("Not built yet", { exact: true })).toHaveCount(3);
   const firstStage = pipeline.getByRole("region", { name: "1. Market Scanner" });
   const secondStage = pipeline.getByRole("region", { name: "2. Market Trend" });
   const lastStage = pipeline.getByRole("region", { name: "5. Controller" });
-  await expect(firstStage.getByText("Token expired")).toBeVisible();
+  await expect(firstStage.getByText("OK")).toBeVisible();
+  await expect(lastStage.getByText("Clear")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Ranked shortlist" })).toContainText("NFO:NIFTY26DEC26000CE");
   await expect(page.getByRole("main").getByRole("button", { name: /buy|sell|order/i })).toHaveCount(0);
   await expect(page.getByRole("region", { name: "Advisory activity" })).toHaveCount(0);
   expect((await secondStage.boundingBox())!.y).toBeGreaterThan((await firstStage.boundingBox())!.y);

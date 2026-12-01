@@ -12,6 +12,9 @@ type RuleId = (typeof ruleIds)[number];
 type FeedRuleId = (typeof feedRuleIds)[number];
 type Unit = (typeof units)[number];
 export type OwnerScannerFeedStatus = (typeof feedStates)[number];
+export function isOwnerScannerFeedStatus(value: unknown): value is OwnerScannerFeedStatus {
+  return isOneOf(value, feedStates);
+}
 
 type OwnerScannerRule = {
   id: RuleId;

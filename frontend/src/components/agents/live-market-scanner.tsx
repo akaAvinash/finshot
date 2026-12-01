@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Status } from "@/components/ui/status";
@@ -30,7 +30,7 @@ const ruleLabels = {
 const quoteLabels = { fresh: "Fresh", stale: "Stale", noData: "No quote yet", unknown: "Unknown instrument" };
 const signalsPerPage = 25;
 
-export function DataAge({ at, now }: { at: string; now: number }) {
+function DataAge({ at, now }: { at: string; now: number }) {
   const seconds = Math.max(0, Math.floor((now - Date.parse(at)) / 1000));
   let age = `${seconds} s ago`;
   if (seconds >= 86400) age = `${Math.floor(seconds / 86400)} d ago`;
@@ -122,7 +122,16 @@ function ScannerReadout({ snapshot, now }: { snapshot: OwnerScannerSnapshot; now
   </>;
 }
 
-export function ScannerDetails({ view, now }: { view: ScannerView; now: number }) {
+export function ScannerHistory({ view }: { view: ScannerView }) {
+  const [now, setNow] = useState(() => Date.now());
+  const ready = view.kind === "ready";
+  useEffect(() => {
+    if (!ready) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [ready]);
+
+  if (view.kind === "hidden") return null;
   return <Card aria-labelledby="live-market-scanner" className="space-y-4 p-4 sm:p-5">
     <h2 id="live-market-scanner" className="font-semibold">Scanner details</h2>
     {view.kind === "loading" && <p role="status" className="text-sm text-muted-foreground">Loading scanner…</p>}

@@ -1,0 +1,76 @@
+{
+  "pipeline": {
+    "source": "market",
+    "role": "advisory",
+    "runId": "pipeline-fixture",
+    "asOf": "2026-12-01T04:30:12Z",
+    "feedStatus": "live",
+    "agents": [
+      {
+        "id": "scan-1", "agent": "market-scanner", "status": "ok",
+        "producedAt": "2026-12-01T04:30:10Z", "dataAsOf": "2026-12-01T04:30:08Z",
+        "dataAgeMs": 2000, "feedStatus": "live",
+        "reasons": ["Scanner published a ranked shortlist."], "inputs": []
+      },
+      {
+        "id": null, "agent": "market-trend", "status": "notBuilt",
+        "producedAt": null, "dataAsOf": null, "dataAgeMs": null, "feedStatus": "live",
+        "reasons": ["Trend observations are unavailable."], "inputs": []
+      },
+      {
+        "id": null, "agent": "options-selector", "status": "notBuilt",
+        "producedAt": null, "dataAsOf": null, "dataAgeMs": null, "feedStatus": "live",
+        "reasons": [], "inputs": []
+      },
+      {
+        "id": null, "agent": "execution-signal", "status": "notBuilt",
+        "producedAt": null, "dataAsOf": null, "dataAgeMs": null, "feedStatus": "live",
+        "reasons": [], "inputs": []
+      }
+    ],
+    "controller": {
+      "killSwitch": { "engaged": false, "reason": null, "since": null },
+      "freshnessLimitSeconds": 15,
+      "cycleSeconds": 10,
+      "decisions": [
+        { "at": "2026-12-01T04:30:10Z", "agent": "market-scanner", "decision": "published", "handoffId": "scan-1", "reason": "Published one ranked option." },
+        { "at": "2026-12-01T04:30:00Z", "agent": "controller", "decision": "killSwitchOff", "handoffId": null, "reason": "Kill switch cleared." }
+      ]
+    }
+  },
+  "shortlist": {
+    "source": "market",
+    "role": "advisory",
+    "runId": "pipeline-fixture",
+    "handoff": {
+      "id": "scan-1", "agent": "market-scanner", "status": "ok",
+      "producedAt": "2026-12-01T04:30:10Z", "dataAsOf": "2026-12-01T04:30:08Z",
+      "dataAgeMs": 2000, "feedStatus": "live", "reasons": ["Scanner published a ranked shortlist."], "inputs": []
+    },
+    "settings": {
+      "cycleSeconds": 10, "shortlistSize": 20, "moveWindowSeconds": 60, "fastMovePercent": 1,
+      "oiStepPercent": 10, "priceMoveStepPercent": 2, "maxSpreadBps": 200, "freshnessLimitSeconds": 15
+    },
+    "universe": {
+      "expiriesPerUnderlying": 2, "strikesEachSide": 10, "contractCount": 84,
+      "underlyings": [
+        { "instrumentId": "NSE:NIFTY50", "name": "NIFTY", "lastPrice": 26005, "atmStrike": 26000, "expiries": ["2026-12-01", "2026-12-08"] },
+        { "instrumentId": "NSE:BANKNIFTY", "name": "BANKNIFTY", "lastPrice": null, "atmStrike": null, "expiries": [] }
+      ]
+    },
+    "items": [
+      {
+        "rank": 1, "instrumentId": "NFO:NIFTY26DEC26000CE", "underlying": "NIFTY", "expiry": "2026-12-01",
+        "strike": 26000, "optionType": "CE", "score": 3.5,
+        "reasons": [
+          { "code": "FAST_MOVE", "text": "Price moved 1.2% in the last 60 seconds." },
+          { "code": "OI_CHANGE", "text": "Open interest rose 15% from its baseline." },
+          { "code": "PRICE_MOVE", "text": "Price is 1.6% above the previous close." }
+        ],
+        "lastPrice": 120.12, "bestBid": 120, "bestAsk": 120.24, "spreadBps": 19.98,
+        "volume": 1000, "oi": 11500, "oiChangePercent": 15, "oiBaseAt": "2026-12-01T04:00:00Z",
+        "changePercent": 1.6, "movePercent": 1.2, "quoteTimestamp": "2026-12-01T04:30:07Z", "dataAgeMs": 3000
+      }
+    ]
+  }
+}

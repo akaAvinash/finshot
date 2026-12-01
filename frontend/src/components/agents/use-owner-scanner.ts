@@ -2,24 +2,29 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { refreshOwnerScanner, type OwnerScannerSnapshot, type OwnerScannerStatus } from "@/lib/api/owner-scanner-client";
+import { refreshOwnerScanner, type OwnerScannerSnapshot } from "@/lib/api/owner-scanner-client";
 import { stagingError } from "@/lib/api/staging-client";
 import { AuthError } from "@/lib/auth/browser-client";
 
-export type ScannerView =
+export type OwnerMarketView<T> =
   | { kind: "loading" | "disabled" | "hidden" }
-  | { kind: "ready"; snapshot: OwnerScannerSnapshot }
-  | { kind: "error"; message: string; lastStatus?: OwnerScannerStatus };
+  | { kind: "ready"; snapshot: T }
+  | { kind: "error"; message: string };
 
-export function useOwnerScanner() {
+export type ScannerView = OwnerMarketView<OwnerScannerSnapshot>;
+
+export function useOwnerMarketRead<T>(
+  read: (previous: T | undefined, signal: AbortSignal) => Promise<T>,
+  errorMessage: string,
+) {
   const router = useRouter();
-  const [view, setView] = useState<ScannerView>({ kind: "loading" });
+  const [view, setView] = useState<OwnerMarketView<T>>({ kind: "loading" });
 
   useEffect(() => {
     let active: AbortController | undefined;
     let timer: number | undefined;
     let terminal = false;
-    let snapshot: OwnerScannerSnapshot | undefined;
+    let snapshot: T | undefined;
 
     function pause() {
       window.clearTimeout(timer);
@@ -32,7 +37,7 @@ export function useOwnerScanner() {
       const request = new AbortController();
       active = request;
       try {
-        const next = await refreshOwnerScanner(snapshot, request.signal);
+        const next = await read(snapshot, request.signal);
         if (request.signal.aborted) return;
         snapshot = next;
         setView({ kind: "ready", snapshot });
@@ -52,11 +57,7 @@ export function useOwnerScanner() {
             return;
           }
         }
-        setView({
-          kind: "error",
-          message: stagingError(error, "Could not load the live market scanner."),
-          lastStatus: snapshot?.status,
-        });
+        setView({ kind: "error", message: stagingError(error, errorMessage) });
       } finally {
         if (active === request) {
           request.abort();
@@ -78,7 +79,11 @@ export function useOwnerScanner() {
       pause();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [router]);
+  }, [router, read, errorMessage]);
 
   return view;
+}
+
+export function useOwnerScanner() {
+  return useOwnerMarketRead(refreshOwnerScanner, "Could not load the live market scanner.");
 }

@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { isIP } from "node:net";
 import { stagingReport, stagingReportCsv } from "./paper-report-fixture.mjs";
@@ -19,6 +20,8 @@ let failNextProfileRead = false;
 let rejectNextProfileCsrf = false;
 let reportMode = "ready";
 let marketMode = "ready";
+let optionsPipelineEnabled = false;
+const optionsPipeline = JSON.parse(readFileSync(new URL("../fixtures/owner-pipeline.json", import.meta.url), "utf8"));
 let alerts = createAlertsFixture();
 let workspaceFixture;
 let liveOrders = createLiveOrdersFixture();
@@ -130,6 +133,7 @@ createServer(async (request, response) => {
     rejectNextProfileCsrf = false;
     reportMode = "ready";
     marketMode = "ready";
+    optionsPipelineEnabled = false;
     alerts = createAlertsFixture();
     workspaceFixture = undefined;
     liveOrders = createLiveOrdersFixture();
@@ -143,6 +147,10 @@ createServer(async (request, response) => {
   }
   if (request.method === "POST" && request.url === "/__fixture/workspace/enable") {
     workspaceFixture = createWorkspaceFixture();
+    return response.writeHead(204).end();
+  }
+  if (request.method === "POST" && request.url === "/__fixture/options-pipeline/enable") {
+    optionsPipelineEnabled = true;
     return response.writeHead(204).end();
   }
   if (request.method === "POST" && request.url === "/__fixture/workspace/reject-broker") {
@@ -250,6 +258,8 @@ createServer(async (request, response) => {
         if (session.phone === testerNumber) return error(response, 403, "TESTER_ACCESS_DENIED");
         if (session.phone !== ownerNumber || !accountRows.get(session.phone).totpEnabled) return error(response, 403, "MARKET_OWNER_FORBIDDEN");
         if (marketMode === "unavailable") return error(response, 503, "MARKET_DATA_UNAVAILABLE");
+        if (optionsPipelineEnabled && url.pathname === "/api/v1/market/owner/pipeline") return json(response, 200, optionsPipeline.pipeline);
+        if (optionsPipelineEnabled && url.pathname === "/api/v1/market/owner/scanner/shortlist") return json(response, 200, optionsPipeline.shortlist);
         if (url.pathname === "/api/v1/market/owner/instruments") {
           return json(response, ...probeInstruments(url.searchParams.get("query"), url.searchParams.get("limit")));
         }

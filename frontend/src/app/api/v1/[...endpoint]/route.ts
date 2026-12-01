@@ -19,6 +19,8 @@ const endpoints = new Map<string, Endpoint>([
   ["market/owner/quotes", { methods: ["GET"], account: true, queryKeys: ["instrumentIds"] }],
   ["market/owner/scanner", { methods: ["GET"], account: true }],
   ["market/owner/scanner/signals", { methods: ["GET"], account: true, queryKeys: ["limit", "cursor", "instrumentId"] }],
+  ["market/owner/pipeline", { methods: ["GET"], account: true }],
+  ["market/owner/scanner/shortlist", { methods: ["GET"], account: true }],
   ["brokers/preview", { methods: ["GET"], account: true }],
   ["broker-connections", { methods: ["GET"], account: true }],
   ["broker-connections/authorizations", { methods: ["POST"], account: true }],
